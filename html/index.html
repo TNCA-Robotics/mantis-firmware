@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TNCA天控智能 | Mantis</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}body{font:15px system-ui,sans-serif;background:#101820;color:#e4edf1;max-width:900px;margin:20px auto;padding:0 14px}h1{font-size:22px}h2{font-size:18px;margin:0 0 12px}header,.bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header{justify-content:space-between}section,details{background:#18242e;border:1px solid #344550;border-radius:6px;padding:14px;margin:12px 0}button,input,select,textarea{font:inherit;color:inherit;background:#223440;border:1px solid #536875;border-radius:4px;padding:9px;max-width:100%}button{cursor:pointer;min-height:42px}button:disabled{opacity:.4;cursor:default}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid #71dbd1}input{width:100px}button.primary{background:#195e59}button.stop{background:#862d34;border-color:#b34d55}small,footer,.muted{color:#aabdc9}summary{cursor:pointer;font-weight:600}details[open]>summary{margin-bottom:12px}table{border-collapse:collapse;width:100%;text-align:left}th,td{padding:7px 4px;border-bottom:1px solid #344550}th{font-size:13px;color:#aabdc9}.scroll{overflow-x:auto}.jog{touch-action:none;user-select:none;min-width:42px}textarea{width:100%;min-height:80px}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto}#msg{min-height:24px;color:#f0ca83}#task{width:180px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.grid section{margin:0}footer{text-align:center;margin:20px 0}label{display:inline-flex;gap:6px;align-items:center}.range{display:block;font-size:11px;color:#aabdc9}@media(max-width:600px){.brandcn{display:none}.grid{grid-template-columns:1fr}body{margin:12px auto;padding:0 8px}section,details{padding:10px}th,td{padding:6px 2px}td input{width:78px;padding:8px 4px}.jog{padding:8px}.bar{gap:6px}h1{font-size:20px}}
+</style>
+<header><h1>TNCA<span class="brandcn">天控智能</span> | Mantis</h1><small id="version">本机控制</small></header>
+<section>
+<strong id="health">未连接设备</strong><p id="state" class="muted">打开设备网页后连接。</p>
+<div class="bar"><button id="source">使用网页控制</button><button id="stop" class="stop">停止并保持</button><button id="resume">解除停止</button></div>
+</section>
+<p id="msg" role="status" aria-live="polite"></p>
+<section>
+<h2>手动控制 <small>角度 °</small></h2>
+<table><thead><tr><th>关节 / 实际</th><th>目标 °</th><th>按住点动</th><th>定位</th></tr></thead><tbody id="joints"></tbody></table>
+<p class="bar"><button id="fill">填入当前位置</button><button id="home" data-motion>初始化位置（含夹爪）</button></p>
+<details><summary>运动参数</summary><div class="bar"><label>速度<input id="spd" type="number" min="0" max="4096" value="600"></label><label>加速度<input id="acc" type="number" min="0" max="254" value="20"></label><label>点动速度<input id="jog" type="number" min="1" max="100" value="10"></label></div><p class="muted">仅用于本页新命令，不写入开机配置。速度 0 使用舵机原生行为。</p></details>
+</section>
+<div class="grid">
+<section><h2>夹爪控制</h2><p id="grip" class="muted">—</p><div class="bar"><button id="open" data-motion>张开</button><button id="close" data-motion>闭合</button><input id="q3" type="number" step="any" aria-label="夹爪目标角度"><button id="gripMove" data-motion>定位 °</button></div><small id="range3"></small></section>
+<section><h2>舵机力矩</h2><p id="torque" class="muted">—</p><div class="bar"><button id="enable">使能力矩</button><button id="disable">释放力矩</button></div><p class="muted">释放后关节不再主动保持。</p></section>
+</div>
+<details><summary>本地任务</summary><div class="bar"><input id="task" list="tasks" maxlength="24" placeholder="选择或输入任务名" aria-label="任务名"><datalist id="tasks"></datalist><button id="list">刷新列表</button><label>次数<input id="times" type="number" min="1" max="10000" value="1"></label><button id="run" data-motion>执行</button><button id="taskStop" class="stop">停止任务</button></div><p id="taskState" class="muted">—</p></details>
+<details id="diagnostics"><summary>设备状态</summary><p id="device"></p><div class="scroll"><table><thead><tr><th>ID</th><th>在线</th><th>原始位置</th><th>电流 mA</th><th>电压 V</th><th>温度 °C</th></tr></thead><tbody id="servos"></tbody></table></div></details>
+<details><summary>JSON 调试</summary><p class="muted">直接发送到固件命令接口，受相同控制来源和参数校验约束。</p><textarea id="json" spellcheck="false" aria-label="JSON 命令">{"T":606}</textarea><p class="bar"><button id="send">发送 JSON</button><button id="info">固件信息</button><button id="status">查询状态</button></p><pre id="reply">仅显示最近一次调试响应。</pre></details>
+<footer>TNCA © 2026 · Mantis</footer>
+<script src="app.js"></script>
+</html>

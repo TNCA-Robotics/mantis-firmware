@@ -1,0 +1,44 @@
+# Arduino build products
+/build/
+*.elf
+*.hex
+*.bin
+*.eep
+*.map
+*.lst
+*.sym
+*.o
+*.d
+*.a
+*.exe
+
+# Arduino IDE and local editors
+.arduinoIDE/
+.vscode/
+.idea/
+*.code-workspace
+
+# Windows metadata
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# HTML and JavaScript tooling
+node_modules/
+dist/
+coverage/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.env
+.env.*
+!.env.example
