@@ -120,6 +120,9 @@ bool maintenanceBusy() {
   return false;
 }
 Error stopMotion() {
+  // No servo motion or initialized bus during the power wait. A late host stop
+  // must not become a cancellation of the startup that has not begun yet.
+  if (state.startup == Startup::Pending) return Error::Ok;
   stopJog(); stopTask(); state.grip = Grip::Idle; state.stopped = true;
   if (state.startup != Startup::Ready) return busHoldCurrent();
   double q[4]; int16_t raw[5];
@@ -142,6 +145,16 @@ Error setTorque(uint8_t id, bool enabled, Source source) {
   if (state.startup == Startup::Failed) return Error::StartupLocked;
   if (state.startup != Startup::Ready) return Error::NotReady;
   if ((taskActive() && source != Source::Task && source != Source::Boot) || storageBusy()) return Error::Busy;
+  bool enable[5] = {}, needsEnable = false;
+  for (unsigned i = 0; i < 5; ++i) {
+    if (id != 254 && id != mapping::ServoIds[i]) continue;
+    // Read the device, not the periodically refreshed diagnostic cache.
+    const int torque = busReadTorque(mapping::ServoIds[i]);
+    if (torque != 0 && torque != 1) return Error::Communication;
+    enable[i] = torque == 0;
+    needsEnable = needsEnable || enable[i];
+  }
+  if (!needsEnable) return Error::Ok;
   // Set current position before enabling, avoiding a jump to a stale servo goal.
   double q[4]; int16_t raw[5];
   if (!actualTarget(q) || !mapping::toServos(q, raw)) return Error::StaleState;
@@ -149,7 +162,12 @@ Error setTorque(uint8_t id, bool enabled, Source source) {
   if (result != Error::Ok) return result;
   memcpy(state.target, raw, sizeof(raw));
   resetGrip(raw[4]);
-  return busTorque(id, true);
+  for (unsigned i = 0; i < 5; ++i) {
+    if (!enable[i]) continue;
+    result = busTorque(mapping::ServoIds[i], true);
+    if (result != Error::Ok) return result;
+  }
+  return Error::Ok;
 }
 Error setJointTorque(unsigned joint, unsigned limit) {
   if (joint >= 4) return Error::Range;

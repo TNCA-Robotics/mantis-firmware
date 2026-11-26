@@ -80,6 +80,7 @@ void busTick();
 Error busSync(const int16_t raw[5], const uint16_t speed[5], const uint8_t acc[5]);
 Error busStartupPosition(uint8_t id, int raw);
 Error busStartupHoldShoulder();
+Error busStartupCenterShoulders();
 Error busHoldCurrent();
 Error busTorque(uint8_t id, bool enabled);
 Error busTorqueLimit(uint8_t id, unsigned limit);

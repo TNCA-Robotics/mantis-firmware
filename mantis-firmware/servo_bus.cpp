@@ -88,6 +88,14 @@ Error busStartupHoldShoulder() {
                              mapping::InitSpeed, mapping::InitAcceleration)) ? Error::Ok : Error::Communication;
 }
 int busReadTorque(uint8_t id) { return servo.readByte(id, SMS_STS_TORQUE_ENABLE); }
+Error busStartupCenterShoulders() {
+  if (state.startup != Startup::Running) return Error::NotReady;
+  // Write both even if one acknowledgement is lost, so retries do not prolong
+  // holding a single-motor compensation target against the enabled follower.
+  const bool active = ack(servo.WritePosEx(12, mapping::Middle, mapping::InitSpeed, mapping::InitAcceleration));
+  const bool follower = ack(servo.WritePosEx(13, mapping::Middle, mapping::InitSpeed, mapping::InitAcceleration));
+  return active && follower ? Error::Ok : Error::Communication;
+}
 Error busHoldCurrent() {
   if (!initialized) return Error::NotReady;
   Error result = Error::Ok;
