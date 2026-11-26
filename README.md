@@ -1,158 +1,141 @@
-# Mantis-firmware
+# mantis-firmware
 
-Mantis-firmware 是 Mantis 机械臂的嵌入式控制固件。它运行在 Mantis 内置的 ESP32 主控上，统一管理底座、肩关节、肘关节和夹爪，并向用户提供本机网页、USB 串口和 HTTP 三种控制入口。
+![ESP32](https://img.shields.io/badge/ESP32-WROOM--32-E7352C?style=flat-square&logo=espressif&logoColor=white) ![Arduino](https://img.shields.io/badge/Arduino-Framework-00878F?style=flat-square&logo=arduino&logoColor=white)
 
-刷入 Mantis-firmware 后，Mantis 可以接收关节角度命令、持续点动、控制夹爪、保存和运行本地任务，并返回真实关节位置、舵机状态、电源状态、任务进度和故障信息。网页和所有通信入口共用同一套坐标映射、运动限位和控制状态，因此同一条命令在不同入口下具有一致的含义。
+[English](README_EN.md) | 中文
 
-## Mantis 硬件配置
+Mantis 机械臂 ESP32 底层控制固件，负责串行总线舵机驱动、上电安全自检、运动与力矩控制、本地任务存储以及串口/板载 HTTP JSON-v1 控制协议。
 
-Mantis-firmware 按照以下机械臂产品硬件配置工作。定制硬件接入时，应先调整引脚、舵机 ID、关节映射和机械限位，并完成完整的实机验证。
+在 Mantis 系统主链路（`mantis-web-frontend → mantis-web-backend → mantis-ros2-app → mantis-ros2 → mantis-sdk (hardwared) → mantis-firmware`，视觉由 `mantis-vision` 统一持有相机与媒体资源）中，本仓库运行在机械臂板载 ESP32-WROOM-32 上，作为最底层硬件执行单元通过 USB 串口与 `mantis-hardwared` 通信，同时也支持独立通过串口或可选的板载 Wi-Fi Web 界面进行调试与单机控制。本仓库面向固件维护人员、硬件调试人员以及协议二次开发者。
 
-| 项目 | 当前配置 |
-| --- | --- |
-| 主控 | ESP32-WROOM-32，Arduino IDE 中选择 `ESP32 Dev Module` |
-| 舵机总线 | 1 Mbps，ESP32 RX=`18`、TX=`19` |
-| 逻辑关节 | 底座、肩、肘、夹爪，共四个逻辑关节 |
-| 舵机 ID | `11`=底座，`12/13`=肩关节，`14`=肘关节，`15`=夹爪 |
-| 肩关节 | 12、13 号舵机反向联动，目标 raw 值之和固定为 `4094` |
-| OLED | I²C 地址 `0x3C`，SDA=`32`、SCL=`33` |
-| 电源监测 | INA219，I²C 地址 `0x42` |
-| 夹爪配置 | `GRIPPER_A_V1` 或 `LEGACY_GRIPPER_V1` |
+## 核心能力
 
-## 使用 Arduino IDE 编译和刷写
+- **5 舵机 → 4 逻辑关节总线驱动**：在 `Serial1`（`1 Mbps`、`8N1`，RX=`GPIO18`、TX=`GPIO19`）上驱动 Feetech SMS/STS 串行总线舵机，映射为底座（ID `11`）、双舵机并联肩关节（ID `12`/`13`，运动目标值满足 `raw[1] + raw[2] == 4094`，实际位置允许存在小幅配对误差）、肘关节（ID `14`）与夹爪（ID `15`，支持 `GRIPPER_A_V1` 含 SmartGrip 堵转自适应保持，以及 `LEGACY_GRIPPER_V1`）。
+- **上电安全初始化与故障锁存**：上电即拉低遗留驱动引脚，依次完成 NVS 夹爪配置加载、5 舵机在线与过流检查（`2000 mA` / `250 ms`）、单臂肩部保持、逐轴归位、双肩偏置校验与夹爪归位；任一环节失败则锁存 `Startup::Failed`（`startup: 3`）并保持力矩以防带载坠落。
+- **串口 JSON-v1 协议与高频静默控制**：USB 串口运行在 `115200 8N1`，行分隔 JSON（单帧最大 `768 B`），支持弧度/角度关节运动（`T101`/`T102`/`T106`/`T121`/`T122`）、点动（`T123`，`250 ms` 死人开关超时）、急停保持（`T0`）/恢复（`T999`）、力矩与 PID 维护、快速状态（`T105` → `T1051`）及完整诊断（`T104`），并抑制 ESP-IDF 杂散日志。
+- **本地任务存储与状态显示**：基于 LittleFS 支持最大 `8192 B` 的原子编辑任务文件（`.mission`）与开机任务（`/boot.mission`）；I²C 驱动 SSD1306 `128×32` OLED（`0x3C`，SDA=`32`、SCL=`33`）与 INA219 电源监测（`0x42`）。
+- **可选板载 Wi-Fi 与 HTTP 控制**：出厂默认 Wi-Fi、Web 与 Web 控制全部关闭，可通过串口指令启用 AP/STA 模式并在 `80` 端口提供内嵌调试页及 `GET /status`、`GET /info`、`POST /command` 接口，且与串口控制源互斥仲裁（`T409`）。
 
-### 1. 安装开发环境
+## 环境与依赖
 
-本项目使用以下可复现构建组合：
+### 固件编译与烧录
 
-| 组件 | 版本 |
-| --- | --- |
-| Arduino IDE | `2.3.6` |
-| ESP32 Arduino Core | `3.0.7` |
-| ArduinoJson | `6.19.4` |
-| SCSservo / SCServo | `1.0.1` |
-| INA219_WE | `1.3.4` |
-| Adafruit SSD1306 | `2.5.15` |
-| Adafruit GFX Library | `1.12.1` |
-| Adafruit BusIO | `1.17.2` |
+- **目标板卡**：ESP32-WROOM-32（Arduino 开发板：`ESP32 Dev Module`、`4MB` Flash）。
+- **开发环境**：Arduino IDE `2.3.6` + ESP32 Arduino Core `3.0.7`（`esp32 by Espressif Systems`）。
+- **必需库版本**：
+  - `ArduinoJson` `6.19.4`（编译期强校验主版本必须为 `6`）
+  - `SCServo` `1.0.1`
+  - `INA219_WE` `1.3.4`
+  - `Adafruit SSD1306` `2.5.15`
+  - `Adafruit GFX Library` `1.12.1`
+  - `Adafruit BusIO` `1.17.2`
 
-在 Arduino IDE 的开发板管理器中安装 `esp32 by Espressif Systems 3.0.7`，再通过库管理器或 ZIP 安装上表中的库。ArduinoJson 使用 6.19.4；电脑中存在多个 ArduinoJson 版本时，应在编译日志中确认实际选择路径。
+### 可选工具链（网页打包与主机测试）
 
-### 2. 打开工程并选择开发板
+- **板载网页打包**：Python 3（运行 `html/pack.py`）。
+- **主机回归与性能测试**：`g++`（C++17）、Node.js、`ArduinoJson 6.19.4` 源码目录（Windows 下可直接运行 `tools/test-host.ps1`）。
 
-用 Arduino IDE 打开 [mantis-firmware.ino](mantis-firmware/mantis-firmware.ino)，然后设置：
+## 编译与烧录
 
-| Arduino IDE 选项 | 设置 |
-| --- | --- |
-| Board | `ESP32 Dev Module` |
-| Flash Size | `4MB` |
-| Partition Scheme | `Huge APP (3MB No OTA/1MB SPIFFS)` |
-| Erase All Flash Before Sketch Upload | 保留配置和任务时选择 `Disabled` |
-| Port | 连接 Mantis 主控的 ESP32 串口/烧录接口后新增的 COM 端口 |
+1. 在 Arduino IDE 中打开 `mantis-firmware/mantis-firmware.ino`。
+2. 配置开发板参数：
+   - **Board**：`ESP32 Dev Module`
+   - **Flash Size**：`4MB`
+   - **Partition Scheme**：`Huge APP (3MB No OTA/1MB SPIFFS)`
+   - **Erase All Flash Before Sketch Upload**：`Disabled`（保留 NVS 配置与 LittleFS 任务文件）
+3. 选择对应 USB 串口，点击 **Verify** 编译并 **Upload** 烧录。
 
-内置网页已经生成到 `mantis-firmware/web_page.h`，普通固件刷写会把网页与程序一起写入 ESP32。
+如修改了 `html/index.html` 或 `html/app.js`，烧录前需先重新打包生成 `mantis-firmware/web_page.h`：
 
-### 3. 上传并观察启动
-
-确认机械臂周围安全、供电和舵机接线正确后点击 Upload。上传完成后 ESP32 自动重启，OLED 显示当前启动阶段，固件依次检查五个舵机并执行回中。舵机电源恢复后，通过复位重新开始完整启动流程。
-
-打开 Arduino IDE Serial Monitor，选择 `115200` 波特率和带换行的发送方式，然后发送：
-
-```json
-{"T":606}
+```bash
+python3 html/pack.py
 ```
 
-设备信息中应显示 `product:"Mantis"` 和 `startup:2`，同时应核对 `active_gripper_profile`、`joint_limits` 和五个舵机的状态。`startup:3` 表示启动保护已经锁定运动，此时发送 `{"T":104}` 可以查看 `phase`、`fault_servo` 和 `fault`，处理对应硬件状态后再复位启动。
+## 快速开始
 
-## 第一次开启网页控制
+**首次上电前核对夹爪型号。** 固件支持 `GRIPPER_A_V1` 和 `LEGACY_GRIPPER_V1`；未保存型号配置时默认使用 `GRIPPER_A_V1`。实际夹爪应与配置一致，型号设置方法见 [协议文档中的夹爪配置](docs/PROTOCOL.md#10-夹爪配置与主机握手)。上电会自动归位，启动完成后还可能执行开机任务，请先留出机械臂活动空间。
 
-Mantis-firmware 的初始网络状态为关闭。设备启动成功后，在串口监视器中依次发送以下两条命令，并等待每条命令返回 `ok:true`：
+1. 按上节完成烧录，接通机械臂 12V 舵机供电与 USB 串口线。OLED 会显示启动阶段，就绪后显示控制来源、网络和任务状态；串口会输出 `{"event":"startup_ready",...}`。
+
+2. 以 `115200 8N1`、行尾 `LF` 或 `CRLF` 打开串口，发送基础信息与状态查询指令（以下均为只读指令）：
+
+   ```json
+   {"T":606}
+   {"T":105}
+   {"T":104}
+   ```
+
+   确认 `T606` 返回 `startup: 2`，并核对 `active_gripper_profile` 与实际夹爪型号一致。
+
+3. 正常接入上位机时，由 `mantis-hardwared` 独占串口并下发主机初始化握手（`{"T":608,"complete":true}`）及运动指令。单机调试可按下面的流程开启板载 Web。
+
+### 可选：板载 Web 上手
+
+```text
+烧录固件 → 查询 T606，确认 startup: 2 → 开启 AP/Web → 连接 Wi-Fi → 打开网页控制
+```
+
+设备就绪后，在串口中依次发送下面两条命令，等待每条返回 `ok: true`。第一条开启并保存 AP 模式，第二条开启并保存 Web 服务：
 
 ```json
 {"T":401,"cmd":1,"save":true}
 {"T":408,"cmd":true,"save":true}
 ```
 
-第一条命令开启并保存 AP 模式，第二条命令开启并保存 Web 服务。随后使用电脑或手机连接：
+使用电脑或手机连接默认 Wi-Fi **`Mantis`**，密码为 **`12345678`**，然后访问 **[http://192.168.4.1/](http://192.168.4.1/)**。在网页确认设备就绪、5 颗舵机在线后，点击“使用网页控制”，即可通过页面进行关节和夹爪控制。
 
-| 项目 | 默认值 |
-| --- | --- |
-| Wi-Fi 名称 | `Mantis` |
-| Wi-Fi 密码 | `12345678` |
-| 网页地址 | `http://192.168.4.1/` |
+## 验证与测试
 
-打开网页后先查看顶部设备状态，确认显示“就绪”和 5/5 个舵机在线，再点击“使用网页控制”。网页取得控制权后，所有网页运动命令由固件统一接收；点击“交回串口控制”即可把运动入口切换到串口。
+- **串口协议只读验收**：
+  - `{"T":606}` 返回 `product: "Mantis"`、`firmware: "1.0.0"`、`protocol: "json-v1"`、`mapping: "mantis-urdf-v1"`、`startup: 2`（就绪）及关节限位。
+  - `{"T":105}` 返回 `T: 1051`、`on: 31`（5 颗舵机全部在线）、4 关节当前弧度 `q` 与双肩误差 `se`。
+  - `{"T":104}` 返回电压/电流、各舵机诊断、故障码、内存与 `max_loop_us`。
+- **主机侧自动化测试**：
+  - 板载网页脚本逻辑单测（跨平台）：
 
-网页提供关节角度定位、按住点动、夹爪控制、力矩开关、已有任务运行、设备状态和 JSON 调试。控制状态始终保存在设备端；结束网页操作时，可以先发送停止命令或交回串口控制。
+    ```bash
+    node tests/web_page_test.cjs
+    ```
 
-## 通过 JSON 控制
+  - C++ 回归与性能测试（Windows PowerShell）：
 
-串口协议是一行一个 JSON 对象，以 LF 或 CRLF 结束，波特率为 115200。HTTP 使用 `POST /command` 发送同样的 JSON 对象；`GET /info` 和 `GET /status` 可以直接读取设备信息和完整状态。
+    ```powershell
+    .\tools\test-host.ps1 -ArduinoLibrariesPath "<PATH_TO_ARDUINO_LIBRARIES>"
+    # 可选附加 -Performance 运行性能测试
+    ```
 
-常用命令：
+## 常用配置与接口
 
-| 目的 | 示例 |
-| --- | --- |
-| 查询设备、能力和限位 | `{"T":606}` |
-| 查询完整状态 | `{"T":104}` |
-| 查询精简关节反馈 | `{"T":105}` |
-| 四关节弧度定位 | `{"T":102,"base":0,"shoulder":0,"elbow":1,"hand":1.2,"spd":600,"acc":20}` |
-| 单关节角度定位 | `{"T":121,"joint":1,"angle":30,"spd":60,"acc":10}` |
-| 停止任务和点动并保持 | `{"T":0}` |
-| 解除普通停止 | `{"T":999}` |
-| 释放全部舵机力矩 | `{"T":210,"cmd":0}` |
+- **协议规范文档**：完整命令表、错误码与返回字段见 [docs/PROTOCOL.md](docs/PROTOCOL.md)（英文版见 [docs/PROTOCOL_EN.md](docs/PROTOCOL_EN.md)）。
+- **串口周期遥测（`T605`）**：`cmd: 0` 关闭，`cmd: 1` 每 `5000 ms` 推送诊断事件，`cmd: 2` 每 `500 ms` 推送 `T105` 快速状态。
+- **高频运动静默约定**：串口下发 `T101`、`T102`、`T106`、`T121`、`T122`、`T123` 成功时不回传响应，仅异常时返回错误 JSON。
+- **持久化存储（NVS 命名空间 `"mantis"`）**：保存 `gripper_profile`、`task_generation`、`select_gripper` 与网络配置结构体。
+- **HTTP 端点（开启 Web 后监听 `80` 端口）**：`GET /`（调试页）、`GET /status`（等同 `T104`）、`GET /info`（等同 `T606`）、`POST /command`（单帧 ≤ `768 B`，要求精确 `Content-Type: application/json`，不接受 `Transfer-Encoding: chunked`，带 `Origin` 头时须严格匹配 `http://<Host>`）。
 
-运动程序应先读取 `T606.joint_limits`，再按照设备返回的范围生成目标。成功的高频串口运动命令采用静默处理，实际位置通过 `T105` 或 `T104` 确认。
+## 二次开发
 
-所有命令、字段、返回值、任务格式、网络配置和错误码都集中在 [Mantis-firmware JSON 协议](docs/PROTOCOL.md) 中。
+- **新增夹爪配置或关节映射**：修改 `mantis-firmware/joint_servo_mapping.h` 与 `joint_servo_mapping.cpp`（如 `GripperProfile`、`SmartGrip` 与原始/弧度限位），并同步更新 `commands.cpp` 中的信息填充逻辑。
+- **扩展 JSON 指令**：在 `mantis-firmware/commands.cpp`（`dispatch()`、`taskCommandAllowed()`、`highRateCommand()`）与 `command_validation.h` 中注册校验与分发逻辑，并同步更新协议文档与 `tests/host/regression.cpp`。
+- **定制板载 Web 页面**：编辑 `html/index.html` 与 `html/app.js` 后运行 `python3 html/pack.py` 重新生成 `web_page.h`，并使用 `node tests/web_page_test.cjs` 验证前端逻辑。
 
-## 本地任务和开机任务
+## 常见问题与排错
 
-任务保存在 ESP32 的 LittleFS 中，断电后继续保留。每个任务由一个说明头和若干关节命令或延时步骤组成；运动步骤提交目标后继续执行下一步，需要停留时应显式加入延时。
+- **Arduino 编译报 `ArduinoJson` 版本错误**：固件通过预处理指令强制要求 `ArduinoJson` v6（推荐 `6.19.4`），安装 v7 会直接中止编译。
+- **上电停留在故障锁存（`startup: 3` / `E_STARTUP_LOCKED`）**：常见原因包括未接 12V 舵机供电、某颗舵机离线超过 `2000 ms`、堵转过流（≥ `2000 mA` 持续 `250 ms`）、肩部保持或归中失败，以及 NVS 夹爪配置异常。发送 `{"T":104}` 查看 `phase`、`fault_servo`、`fault`，排除硬件问题后重新上电。
+- **肩部偏移 `40 ticks` 会怎样？** 肘部和底座归位时，肩部需要保持不动；偏离保持位置超过 `40 ticks` 会触发故障。肩部自身归中后，若稳定期间偏差又扩大超过 `40 ticks`，固件会先进行微调；归中偏差过大或微调超时才会锁定启动。
+- **指令返回 `E_CONTROL_SOURCE`**：当前控制权归属与指令来源不匹配（串口与 Web 互斥），可通过 `{"T":409,"cmd":false}` 切回串口控制或 `true` 切至 Web 控制。
+- **HTTP `POST /command` 返回 `400` / `403`**：检查请求头 `Content-Type` 是否严格为 `application/json`（不可附带 `; charset=utf-8`）、避免分块传输，并确认 `Origin` 与 `Host` 一致。
+- **切换夹爪型号或恢复出厂后旧任务失效**：通过 `T607` 更换夹爪型号会更新任务代次，使旧 `.mission` 任务失效；重复选择同一型号不会反复更新代次，是否需要重启以返回的 `restart_required` 为准。普通 `{"T":604}` 只重置网络配置并重启，保留夹爪型号和任务代次；完整出厂重置 `{"T":604,"factory":true,"confirm":true}` 才会同时重置夹爪配置并使旧任务失效。
 
-内置网页用于列出和运行已有任务；任务创建、姿态录制、步骤编辑和 boot 设置通过 JSON 命令完成，对应协议命令为 `T220` 至 `T243`、`T602` 和 `T603`。
+## 相关组件
 
-存储编辑采用异步提交。收到 `accepted:true,pending:true` 表示请求已经进入编辑流程，后续通过串口 `storage_done` / `storage_failed` 事件，或者 `T104` 中的存储状态确认最终结果。
-
-## 配置与数据
-
-| 内容 | 保存位置 | 生命周期 |
-| --- | --- | --- |
-| Wi-Fi、Web 和控制来源开机设置 | ESP32 NVS | 普通重启和同分区固件更新后保留 |
-| 夹爪型号和任务代次 | ESP32 NVS | 普通重启和同分区固件更新后保留 |
-| 普通文件、任务和 boot 任务 | LittleFS | 普通重启和同分区固件更新后保留 |
-| `host_init_pending` | RAM | 每次 ESP32 重启时重新建立 |
-
-协议响应和设备日志会隐藏 Wi-Fi 密码。完整出厂重置会更新任务代次，后续应使用当前夹爪配置重新建立任务。
-
-## 项目目录
-
-| 路径 | 用途 |
-| --- | --- |
-| `mantis-firmware/` | 可以直接由 Arduino IDE 打开的 Mantis-firmware 源码 |
-| `docs/PROTOCOL.md` | 完整且以当前源码为准的 JSON 协议文档 |
-| `html/` | 内置网页的可编辑 HTML、JavaScript 和打包脚本 |
-| `tests/host/` | 在 Windows 主机上模拟舵机、存储、网络和 NVS 的回归测试 |
-| `tests/web_page_test.cjs` | 内置网页逻辑测试 |
-| `tools/test-host.ps1` | 编译并运行主机回归测试和网页测试 |
-
-普通使用者使用 `mantis-firmware/` 和协议文档即可完成编译、刷写和设备接入。
-
-## 修改网页和运行测试
-
-修改 `html/index.html` 或 `html/app.js` 后，运行以下命令重新生成嵌入式网页：
-
-```powershell
-python .\html\pack.py
-```
-
-主机测试使用 `g++`、Node.js 和 ArduinoJson 6.19.4 源码。Arduino 库位于自定义目录时，可以传入路径：
-
-```powershell
-.\tools\test-host.ps1 -ArduinoLibrariesPath "D:\Arduino\libraries"
-```
-
-自动化测试覆盖协议校验、坐标映射、任务、存储、网络和网页逻辑；目标硬件验证继续覆盖真实机械负载、电气故障、总线时序和制动距离。
+- `mantis-deployment`：Ubuntu 20.04 ARM64 整机打包、systemd 服务编排与现场初始化工具
+- `mantis-web-frontend`：基于 Vue 3 + Vite 的浏览器控制前端（实时视频、点选抓取、点动控制）
+- `mantis-web-backend`：浏览器接入后端（`mantis-web` HTTP/WebSocket 网关与 `mantis-video-gateway` WebRTC 视频网关）
+- `mantis-ros2-app`：产品控制 gRPC 网关（`mantis_control_gateway`）、视觉 ROS 2 适配器与应用启动编排
+- `mantis-ros2`：ROS 2 Humble 机械臂模型、`ros2_control` 硬件接口、MoveIt 2 规划与实时 Servo
+- `mantis-sdk`：Linux 设备守护进程（`mantis-hardwared`）、C++ 设备客户端、CLI 工具与解析运动学库
+- `mantis-vision`：相机采集守护进程（`mantis-visiond`）、深度定位、感知与 H.264 视频编码
 
 ## License
 
