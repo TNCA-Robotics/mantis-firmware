@@ -485,7 +485,7 @@ Use this command for connection setup and capability discovery. The response inc
 Response excerpt:
 
 ```json
-{"product":"Mantis","firmware":"1.0.0","protocol":"json-v1","mapping":"mantis-urdf-v1","startup":2,"host_init_pending":true,"active_gripper_profile":"GRIPPER_A_V1","max_frame":768,"baud":115200,"T":606,"ok":true,"code":"OK"}
+{"product":"Mantis","firmware":"1.1.0","protocol":"json-v1","mapping":"mantis-urdf-v1","startup":2,"host_init_pending":true,"active_gripper_profile":"GRIPPER_A_V1","max_frame":768,"baud":115200,"T":606,"ok":true,"code":"OK"}
 ```
 
 Clients should use the returned `joint_limits` and `raw_limits` directly. Endpoints are emitted with enough double precision to be submitted back to motion commands unchanged.

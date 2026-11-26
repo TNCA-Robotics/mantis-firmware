@@ -485,7 +485,7 @@ raw_acc   = round(acc / 360 × 4096)
 响应片段示例：
 
 ```json
-{"product":"Mantis","firmware":"1.0.0","protocol":"json-v1","mapping":"mantis-urdf-v1","startup":2,"host_init_pending":true,"active_gripper_profile":"GRIPPER_A_V1","max_frame":768,"baud":115200,"T":606,"ok":true,"code":"OK"}
+{"product":"Mantis","firmware":"1.1.0","protocol":"json-v1","mapping":"mantis-urdf-v1","startup":2,"host_init_pending":true,"active_gripper_profile":"GRIPPER_A_V1","max_frame":768,"baud":115200,"T":606,"ok":true,"code":"OK"}
 ```
 
 客户端应直接采用返回的 `joint_limits` 和 `raw_limits`。端点使用足够的 double 精度输出，能够原样提交回运动命令。

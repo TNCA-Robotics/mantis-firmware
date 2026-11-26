@@ -8,7 +8,7 @@
 #endif
 
 namespace mantis {
-constexpr const char *FirmwareVersion = "1.0.0";
+constexpr const char *FirmwareVersion = "1.1.0";
 constexpr const char *ProtocolVersion = "json-v1";
 constexpr const char *BuildId = __DATE__ " " __TIME__;
 constexpr uint32_t FeedbackPeriodMs = 20, DiagnosticPeriodMs = 1000, JogTimeoutMs = 250;
