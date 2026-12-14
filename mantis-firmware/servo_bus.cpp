@@ -11,6 +11,8 @@ struct EepromTimeoutGuard {
   EepromTimeoutGuard() : previous(servo.IOTimeOut) { servo.IOTimeOut = EepromTimeoutMs; }
   ~EepromTimeoutGuard() { servo.IOTimeOut = previous; }
 };
+// SCServo returns the transaction result separately from the device alarm bits.
+// A valid response with an alarm still permits holding, reducing torque and releasing.
 static bool ack(int result) { return result == 1; }
 static bool known(uint8_t id) { return id >= mapping::ServoIds[0] && id <= mapping::ServoIds[4]; }
 
@@ -119,7 +121,6 @@ Error busStartupHoldShoulders() {
   const bool ok13 = ack(servo.WritePosEx(13, follower.position, mapping::InitSpeed, mapping::InitAcceleration));
   return ok12 && ok13 ? Error::Ok : Error::Communication;
 }
-bool busPing(uint8_t id) { return id > 0 && id <= 253 && servo.Ping(id) == id; }
 int busReadTorque(uint8_t id) { return servo.readByte(id, SMS_STS_TORQUE_ENABLE); }
 Error busStartupPresetFollower() {
   if (state.startup != Startup::Running) return Error::NotReady;
@@ -169,59 +170,111 @@ Error busTorque(uint8_t id, bool enabled) {
   }
   return ok ? Error::Ok : Error::Communication;
 }
-Error busTorqueLimit(uint8_t id, unsigned limit) {
+Error busTorqueLimit(uint8_t id, unsigned limit, bool verifyCached) {
   if (!known(id)) return Error::Range;
   if (id == 15 && !mapping::active) return Error::StartupLocked;
   if (limit < (id == 15 ? mapping::active->minTorque : mapping::MinTorque) ||
       limit > (id == 15 ? mapping::active->maxTorque : mapping::MaxTorque)) return Error::Range;
-  if (torqueLimit[id - 11] == int(limit)) return Error::Ok;
-  // Address 48 is SRAM in the original SCServo register map. No EEPROM unlock is needed.
-  if (!ack(servo.writeWord(id, SMS_STS_TORQUE_LIMIT_L, limit))) return Error::Communication;
+  if (torqueLimit[id - 11] == int(limit)) {
+    if (!verifyCached || servo.readWord(id, SMS_STS_TORQUE_LIMIT_L) == int(limit))
+      return Error::Ok;
+  }
+  // A lost acknowledgement may still have changed SRAM. Do not keep either value as confirmed.
+  torqueLimit[id - 11] = -1;
+  if (id == 15) state.gripTorque = -1;
+  if (!ack(servo.writeWord(id, SMS_STS_TORQUE_LIMIT_L, limit)) ||
+      servo.readWord(id, SMS_STS_TORQUE_LIMIT_L) != int(limit))
+    return Error::Communication;
   torqueLimit[id - 11] = limit;
   if (id == mapping::ServoIds[4]) state.gripTorque = limit;
   return Error::Ok;
 }
+static bool lockEeprom(uint8_t id) {
+  // A lock write may take effect without an ACK. Verify the lock itself, separately from PID.
+  for (unsigned attempt = 0; attempt < 2; ++attempt) {
+    servo.LockEprom(id);
+    if (servo.readByte(id, SMS_STS_LOCK) == 1) return true;
+  }
+  return false;
+}
 Error busPid(uint8_t id, unsigned p, unsigned i, int d) {
   if (!known(id) || p > 254 || i > 254 || d < -1 || d > 254) return Error::Range;
-  // Low-frequency only; confirm current registers first to avoid blind or redundant EEPROM writes.
-  const int curP = servo.readByte(id, 21);
-  const int curI = servo.readByte(id, 23);
-  const int curD = d >= 0 ? servo.readByte(id, 22) : d;
-  if (curP < 0 || curI < 0 || (d >= 0 && curD < 0)) return Error::Communication;
-  if (curP == int(p) && curI == int(i) && (d < 0 || curD == d)) return Error::Ok;
+  const uint8_t regs[] = {21, 23, 22};
+  const int desired[] = {int(p), int(i), d};
+  const unsigned count = d < 0 ? 2 : 3;
+  bool changed[3] = {}, needsWrite = false;
+  for (unsigned n = 0; n < count; ++n) {
+    const int value = servo.readByte(id, regs[n]);
+    if (value < 0) return Error::Communication;
+    changed[n] = value != desired[n];
+    needsWrite |= changed[n];
+  }
   EepromTimeoutGuard guard;
-  if (!ack(servo.unLockEprom(id))) return Error::Communication;
-  bool ok = ack(servo.writeByte(id, 21, p));
-  ok = ack(servo.writeByte(id, 23, i)) && ok;
-  if (d >= 0) ok = ack(servo.writeByte(id, 22, d)) && ok;
-  ok = ack(servo.LockEprom(id)) && ok;
-  return ok ? Error::Ok : Error::Communication;
+  if (!needsWrite) {
+    const int locked = servo.readByte(id, SMS_STS_LOCK);
+    return (locked == 1 || (locked == 0 && lockEeprom(id))) ? Error::Ok : Error::Communication;
+  }
+  bool ok = ack(servo.unLockEprom(id));
+  for (unsigned n = 0; ok && n < count; ++n)
+    if (changed[n]) ok = ack(servo.writeByte(id, regs[n], desired[n]));
+  // Even an unsuccessful unlock can mean that only the reply was lost.
+  if (!lockEeprom(id) || !ok) return Error::Communication;
+  for (unsigned n = 0; n < count; ++n)
+    if (servo.readByte(id, regs[n]) != desired[n]) return Error::Communication;
+  return Error::Ok;
 }
 Error busMiddle(uint8_t id) {
   if (!known(id)) return Error::Range;
-  if (state.startup != Startup::Running) latchStartupFailure(id, Fault::Maintenance);
+  if (busReadTorque(id) != 0) return Error::Communication;
   EepromTimeoutGuard guard;
   return ack(servo.CalibrationOfs(id)) ? Error::Ok : Error::Communication;
 }
-Error busChangeId(uint8_t oldId, uint8_t newId) {
-  if (!oldId || oldId > 253 || !newId || newId > 253 || oldId == newId) return Error::Range;
-  if (servo.Ping(oldId) != oldId) return Error::Communication;
-  if (servo.Ping(newId) == newId) return Error::Exists;
-  if (!ack(servo.EnableTorque(oldId, 0))) return Error::Communication;
+static bool responds(uint8_t id) {
+  for (unsigned attempt = 0; attempt < 3; ++attempt)
+    if (servo.Ping(id) == id) return true;
+  return false;
+}
+Error busMaintenance(uint8_t id, uint8_t newId) {
+  if (!id || id > 253 || newId > 253 || id == newId || (!newId && !known(id))) return Error::Range;
+  if (!responds(id)) return Error::Communication;
+  if (newId && responds(newId)) return Error::Exists;
+
+  // An expected ID may be missing during factory recovery. Always verify the selected
+  // device, including a replacement outside 11..15, before touching its EEPROM.
+  bool released = true;
+  for (uint8_t other : mapping::ServoIds) {
+    if (other == id) continue;
+    const Error result = busTorque(other, false);
+    if (result != Error::Ok && !responds(other)) continue;
+    if (busReadTorque(other) != 0) released = false;
+  }
+  if (known(id)) busTorque(id, false);
+  else servo.EnableTorque(id, 0);
+  // From the first release onwards, even an aborted maintenance operation requires reboot.
+  latchStartupFailure(id, Fault::Maintenance);
+  if (!released || busReadTorque(id) != 0) return Error::Communication;
+  if (!newId) return busMiddle(id);
+
   EepromTimeoutGuard guard;
-  if (!ack(servo.unLockEprom(oldId))) return Error::Communication;
-  // A lost response after an EEPROM write must not leave normal motion enabled with an uncertain ID.
-  latchStartupFailure(oldId, Fault::Maintenance);
-  // The ID change response can use the old or new ID; verify by pinging and relocking the new ID.
-  servo.writeByte(oldId, SMS_STS_ID, newId);
-  if (servo.Ping(newId) != newId) { servo.LockEprom(oldId); return Error::Communication; }
-  return ack(servo.LockEprom(newId)) ? Error::Ok : Error::Communication;
+  if (!ack(servo.unLockEprom(id))) {
+    lockEeprom(id);
+    return Error::Communication;
+  }
+  // The reply may use either ID. Do not repeat the ID write on a lost reply.
+  servo.writeByte(id, SMS_STS_ID, newId);
+  if (!responds(newId)) {
+    lockEeprom(id);
+    lockEeprom(newId);
+    return Error::Communication;
+  }
+  return lockEeprom(newId) ? Error::Ok : Error::Communication;
 }
 Error busInspect(uint8_t id, JsonObject out) {
   if (!id || id > 253) return Error::Range;
   out["id"] = id;
   if (servo.FeedBack(id) == -1) { out["online"] = false; return Error::Communication; }
   out["online"] = true;
+  out["alarm"] = servo.Error; // Capture the feedback status before another transaction overwrites it.
   out["position"] = servo.ReadPos(-1); out["speed"] = servo.ReadSpeed(-1);
   out["load"] = servo.ReadLoad(-1); out["current_raw"] = servo.ReadCurrent(-1);
   out["voltage_raw"] = servo.ReadVoltage(-1); out["temperature_c"] = servo.ReadTemper(-1);

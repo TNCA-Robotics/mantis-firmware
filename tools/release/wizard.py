@@ -128,7 +128,14 @@ class Host:
 
     def query(self, port, command, timeout=2.0):
         # 在单次 TIOCMBIC 中原子清除 DTR|RTS 并关闭 HUPCL，避免 pyserial 分步拉低触发 ESP32 硬件复位。
+        if timeout <= 0:
+            return None
+        if (fcntl is None or termios is None or not hasattr(os, "O_NOCTTY")
+                or not all(hasattr(termios, name) for name in ("TIOCMBIC", "TIOCM_DTR", "TIOCM_RTS"))):
+            raise OSError(errno.ENOSYS, "Serial query requires Linux fcntl and termios")
+        deadline = time.monotonic() + timeout
         with self.backend.locked_device(port):
+            exclusive = False
             fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK | os.O_CLOEXEC)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -136,6 +143,7 @@ class Host:
                 attrs[0] &= ~(
                     termios.IGNBRK | termios.BRKINT | termios.PARMRK | termios.ISTRIP
                     | termios.INLCR | termios.IGNCR | termios.ICRNL | termios.IXON
+                    | getattr(termios, "IXOFF", 0) | getattr(termios, "IXANY", 0)
                 )
                 attrs[1] &= ~termios.OPOST
                 attrs[2] &= ~(termios.CSIZE | termios.PARENB | termios.CSTOPB | termios.HUPCL)
@@ -149,22 +157,29 @@ class Host:
                 attrs[6][termios.VTIME] = 0
                 termios.tcsetattr(fd, termios.TCSANOW, attrs)
                 bits = struct.pack("i", termios.TIOCM_DTR | termios.TIOCM_RTS)
-                for req, arg in ((termios.TIOCMBIC, bits), (termios.TIOCEXCL, None)):
+                try:
+                    fcntl.ioctl(fd, termios.TIOCMBIC, bits)
+                except OSError as error:
+                    if error.errno not in (errno.ENOTTY, errno.EINVAL):
+                        raise
+                if hasattr(termios, "TIOCEXCL") and hasattr(termios, "TIOCNXCL"):
                     try:
-                        fcntl.ioctl(fd, req) if arg is None else fcntl.ioctl(fd, req, arg)
+                        fcntl.ioctl(fd, termios.TIOCEXCL)
+                        exclusive = True
                     except OSError as error:
                         if error.errno not in (errno.ENOTTY, errno.EINVAL):
                             raise
                 termios.tcflush(fd, termios.TCIFLUSH)
                 payload = (json.dumps(command) + "\n").encode("ascii")
-                write_deadline = time.monotonic() + max(1.0, timeout)
                 sent = 0
                 while sent < len(payload):
-                    remaining = write_deadline - time.monotonic()
+                    remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return None
                     if not select.select([], [fd], [], min(0.1, remaining))[1]:
                         continue
+                    if time.monotonic() >= deadline:
+                        return None
                     try:
                         written = os.write(fd, payload[sent:])
                     except BlockingIOError:
@@ -172,20 +187,28 @@ class Host:
                     if written <= 0:
                         return None
                     sent += written
-                deadline, pending = time.monotonic() + timeout, b""
-                while time.monotonic() < deadline:
-                    remaining = max(0.0, deadline - time.monotonic())
+                pending = b""
+                discarding = False
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
                     if not select.select([fd], [], [], min(0.1, remaining))[0]:
                         continue
+                    if time.monotonic() >= deadline:
+                        return None
                     try:
                         chunk = os.read(fd, 4096)
                     except BlockingIOError:
                         continue
                     if not chunk:
-                        continue
+                        return None
                     pending += chunk
                     while b"\n" in pending:
                         line, pending = pending.split(b"\n", 1)
+                        if discarding or len(line) > 8192:
+                            discarding = False
+                            continue
                         try:
                             answer = json.loads(line)
                         except (ValueError, UnicodeError):
@@ -202,13 +225,18 @@ class Host:
                         return answer
                     if len(pending) > 8192:
                         pending = b""
-                return None
+                        discarding = True
+            except getattr(termios, "error", ()) as error:
+                # Some Python builds expose terminal configuration errors separately from OSError.
+                raise OSError(*error.args) from error
             finally:
                 try:
-                    fcntl.ioctl(fd, termios.TIOCNXCL)
+                    if exclusive:
+                        fcntl.ioctl(fd, termios.TIOCNXCL)
                 except OSError:
                     pass
-                os.close(fd)
+                finally:
+                    os.close(fd)
 
     def hard_reset(self, port):
         serial = self.serial_module()

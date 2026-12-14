@@ -42,7 +42,17 @@ void event(const char *kind, Error result, unsigned detail) {
   char buffer[384]; serializeJson(doc, buffer, sizeof(buffer));
   if (!serialEnqueue(buffer)) ++state.droppedEvents;
 }
-void startupService() { serialFlushTick(); serialTick(); powerTick(); displayTick(); }
+static void powerTick(bool waitingForPower = false) {
+  const bool offline = state.startup == Startup::Ready && state.allOffline;
+  const uint32_t period = waitingForPower || offline ? 100 : 1000;
+  const uint32_t now = millis();
+  if (state.powerPolled && uint32_t(now - state.lastPowerPollMs) < period) return;
+  // Rate-limit failed I2C attempts too, without changing the last valid sample time.
+  state.powerPolled = true;
+  state.lastPowerPollMs = now;
+  samplePower();
+}
+void startupService(bool waitingForPower) { serialFlushTick(); serialTick(); powerTick(waitingForPower); displayTick(); }
 void firmwareSetup() {
   // First executable action: all six retired driver outputs LOW, no PWM attachment.
   const uint8_t pins[] = {25, 17, 21, 22, 23, 26};

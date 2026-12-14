@@ -5,8 +5,7 @@ namespace mantis {
 // Physical startup order retained. Communication gets a bounded retry window;
 // failures hold torque instead of releasing a loaded arm.
 constexpr uint32_t FeedbackMs = 20, ConfirmMs = 250, MoveTimeoutMs = 5000;
-constexpr int CurrentThresholdMa = 2000, MovementWindow = 10, GoalError = 80;
-constexpr int HoldError = 80;
+constexpr int CurrentThresholdMa = 2000, MovementWindow = 10;
 constexpr int ElbowHomeError = 160, BaseHomeError = 120, GripperHomeError = 120;
 constexpr int ShoulderPairSkipError = 35, ShoulderHomeError = 160;
 constexpr int CenterError = 20, CalibCenterError = 25, CalibPairError = 25;
@@ -40,12 +39,31 @@ static bool readStartup(unsigned index, bool diagnostics = false) {
   latchStartupFailure(mapping::ServoIds[index], state.stopped ? Fault::Canceled : Fault::Communication);
   return false;
 }
+static bool readShoulders() {
+  const uint32_t began = millis();
+  uint8_t failed = 13;
+  do {
+    startupService();
+    if (state.stopped) break;
+    // Retry both together. Never combine a new sample with one from before a bus timeout.
+    failed = 13;
+    if (busRead(2)) {
+      failed = 12;
+      if (busRead(1) && uint32_t(millis() - state.live[2].sampledMs) <= FeedbackMs) return true;
+    }
+    pauseStartup(RetryMs);
+  } while (uint32_t(millis() - began) < CommunicationWaitMs);
+  latchStartupFailure(failed, state.stopped ? Fault::Canceled : Fault::Communication);
+  return false;
+}
 enum class StartupWrite { Position, ShoulderHold, ShouldersHold, FollowerPreset, ShoulderCenter, Pid, Torque, TorqueLimit };
 static bool writeStartup(StartupWrite operation, uint8_t id, int value = 0) {
   const uint32_t began = millis();
   Error result = Error::Communication;
   do {
-    if (state.stopped) break;
+    // Service stops between transactions even when every write succeeds.
+    startupService();
+    if (state.stopped || state.restartPending) break;
     switch (operation) {
     case StartupWrite::Position: result = busStartupPosition(id, value); break;
     case StartupWrite::ShoulderHold: result = busStartupHoldShoulder(); break;
@@ -88,116 +106,96 @@ static Fault monitorCurrent(const uint8_t ids[], unsigned count, uint32_t durati
       if (fabsf(state.live[ids[i] - 11].currentRaw * 6.5f) >= CurrentThresholdMa) {
         if (!over[i]) { over[i] = true; overSince[i] = millis(); }
         else if (uint32_t(millis() - overSince[i]) >= ConfirmMs) { failed = ids[i]; return Fault::Stall; }
+        if (uint32_t(millis() - began) >= duration + CommunicationWaitMs) { failed = ids[i]; return Fault::Timeout; }
+        retry = true; // Resolve a late high-current sample before handing off to the next axis.
       } else over[i] = false;
     }
     pauseStartup(FeedbackMs);
   }
   return checkCanceled();
 }
-static Fault checkHold(uint8_t id, int position, uint32_t &failureSince, bool &over, uint32_t &overSince) {
+struct HoldState {
+  bool missing = false, over = false;
+  uint32_t failureSince = 0, overSince = 0;
+};
+static Fault checkHold(uint8_t id, int position, HoldState &hold) {
   if (checkCanceled() != Fault::None) return Fault::Canceled;
   if (!busRead(id - 11)) {
-    if (!failureSince) failureSince = millis();
-    return uint32_t(millis() - failureSince) >= CommunicationWaitMs ? Fault::Communication : Fault::None;
+    if (!hold.missing) { hold.missing = true; hold.failureSince = millis(); }
+    return uint32_t(millis() - hold.failureSince) >= CommunicationWaitMs ? Fault::Communication : Fault::None;
   }
-  failureSince = 0;
-  if (abs(state.live[id - 11].position - position) > HoldError) return Fault::Hold;
+  hold.missing = false;
+  if (abs(state.live[id - 11].position - position) > ShoulderHoldError) return Fault::Hold;
   if (fabsf(state.live[id - 11].currentRaw * 6.5f) >= CurrentThresholdMa) {
-    if (!over) { over = true; overSince = millis(); }
-    else if (uint32_t(millis() - overSince) >= ConfirmMs) return Fault::Stall;
-  } else over = false;
+    if (!hold.over) { hold.over = true; hold.overSince = millis(); }
+    else if (uint32_t(millis() - hold.overSince) >= ConfirmMs) return Fault::Stall;
+  } else hold.over = false;
   return Fault::None;
 }
-static bool holdObserve(int position) {
-  bool over = false; uint32_t failureSince = 0, overSince = 0, began = millis();
-  while (uint32_t(millis() - began) < 300 || failureSince) {
-    Fault result = checkHold(12, position, failureSince, over, overSince);
-    if (result != Fault::None) { latchStartupFailure(12, result); return false; }
-    pauseStartup(FeedbackMs);
-  }
-  return !state.stopped;
-}
-static bool holdObservePair(int pos12, int pos13) {
-  bool over[2] = {}; uint32_t failureSince[2] = {}, overSince[2] = {}, began = millis();
-  const uint8_t ids[2] = {12, 13};
-  const int targets[2] = {pos12, pos13};
-  while (uint32_t(millis() - began) < 300 || failureSince[0] || failureSince[1]) {
-    for (unsigned i = 0; i < 2; ++i) {
-      Fault result = checkHold(ids[i], targets[i], failureSince[i], over[i], overSince[i]);
-      if (result != Fault::None) { latchStartupFailure(ids[i], result); return false; }
+static bool holdObserve(int pos12, int pos13 = -1) {
+  HoldState holds[2];
+  const int targets[] = {pos12, pos13};
+  const unsigned count = pos13 < 0 ? 1 : 2;
+  const uint32_t began = millis();
+  bool pending;
+  do {
+    pending = false;
+    for (unsigned i = 0; i < count; ++i) {
+      Fault result = checkHold(12 + i, targets[i], holds[i]);
+      if (holds[i].missing || holds[i].over) {
+        pending = true;
+        if (result == Fault::None && uint32_t(millis() - began) >= 300 + CommunicationWaitMs)
+          result = holds[i].missing ? Fault::Communication : Fault::Timeout;
+      }
+      if (result != Fault::None) { latchStartupFailure(12 + i, result); return false; }
     }
     pauseStartup(FeedbackMs);
-  }
+  } while (!state.stopped && (uint32_t(millis() - began) < 300 || pending));
   return !state.stopped;
 }
-static Fault waitMove(uint8_t id, int goal, int tolerance, const uint8_t holdIds[], const int holdPos[], unsigned holdCount, uint8_t &failed) {
-  uint32_t began = millis(), stallSince = 0, failureSince = 0;
-  uint32_t holdFailureSince[2] = {}, holdOverSince[2] = {};
+struct MoveState {
+  bool missing = false, stall = false;
+  uint32_t failureSince = 0, stallSince = 0;
   int minPosition = 0, maxPosition = 0;
-  bool stall = false, holdOver[2] = {};
-  failed = id;
+};
+static Fault waitMove(const uint8_t ids[], unsigned count, int tolerance, const uint8_t holdIds[],
+                      const int holdPos[], unsigned holdCount, uint8_t &failed) {
+  const uint32_t began = millis();
+  MoveState moves[2];
+  HoldState holds[2];
+  failed = ids[0];
   while (uint32_t(millis() - began) < MoveTimeoutMs) {
     if (checkCanceled() != Fault::None) return Fault::Canceled;
-    bool reached = false;
-    if (!busRead(id - 11)) {
-      if (!failureSince) failureSince = millis();
-      if (uint32_t(millis() - failureSince) >= CommunicationWaitMs) return Fault::Communication;
-    } else {
-      failureSince = 0;
-      const ServoState &s = state.live[id - 11];
-      int error = abs(goal - s.position); reached = error <= tolerance;
-      if (!reached && error > GoalError && fabsf(s.currentRaw * 6.5f) >= CurrentThresholdMa) {
-        if (!stall) { stall = true; stallSince = millis(); minPosition = maxPosition = s.position; }
-        else {
-          minPosition = min(minPosition, int(s.position)); maxPosition = max(maxPosition, int(s.position));
-          if (maxPosition - minPosition > MovementWindow) { stallSince = millis(); minPosition = maxPosition = s.position; }
-          else if (uint32_t(millis() - stallSince) >= ConfirmMs) return Fault::Stall;
-        }
-      } else stall = false;
-    }
-    bool holdMissing = false;
-    for (unsigned i = 0; i < holdCount; ++i) {
-      Fault result = checkHold(holdIds[i], holdPos[i], holdFailureSince[i], holdOver[i], holdOverSince[i]);
-      if (result != Fault::None) { failed = holdIds[i]; return result; }
-      if (holdFailureSince[i]) holdMissing = true;
-    }
-    if (reached && !holdMissing) return Fault::None;
-    pauseStartup(FeedbackMs);
-  }
-  return Fault::Timeout;
-}
-static Fault waitMovePair(int goal, int tolerance, uint8_t &failed) {
-  const uint8_t ids[2] = {12, 13};
-  uint32_t began = millis(), stallSince[2] = {}, failureSince[2] = {};
-  int minPosition[2] = {}, maxPosition[2] = {};
-  bool stall[2] = {}, reached[2] = {};
-  failed = 12;
-  while (uint32_t(millis() - began) < MoveTimeoutMs) {
-    if (checkCanceled() != Fault::None) return Fault::Canceled;
-    for (unsigned i = 0; i < 2; ++i) {
-      reached[i] = false;
+    bool ready = true;
+    for (unsigned i = 0; i < count; ++i) {
+      MoveState &m = moves[i];
       if (!busRead(ids[i] - 11)) {
-        if (!failureSince[i]) failureSince[i] = millis();
-        if (uint32_t(millis() - failureSince[i]) >= CommunicationWaitMs) { failed = ids[i]; return Fault::Communication; }
+        if (!m.missing) { m.missing = true; m.failureSince = millis(); }
+        failed = ids[i]; ready = false;
+        if (uint32_t(millis() - m.failureSince) >= CommunicationWaitMs) return Fault::Communication;
         continue;
       }
-      failureSince[i] = 0;
+      m.missing = false;
       const ServoState &s = state.live[ids[i] - 11];
-      const int error = abs(goal - s.position);
-      reached[i] = error <= tolerance;
-      if (!reached[i] && error > GoalError && fabsf(s.currentRaw * 6.5f) >= CurrentThresholdMa) {
-        if (!stall[i]) { stall[i] = true; stallSince[i] = millis(); minPosition[i] = maxPosition[i] = s.position; }
-        else {
-          minPosition[i] = min(minPosition[i], int(s.position)); maxPosition[i] = max(maxPosition[i], int(s.position));
-          if (maxPosition[i] - minPosition[i] > MovementWindow) { stallSince[i] = millis(); minPosition[i] = maxPosition[i] = s.position; }
-          else if (uint32_t(millis() - stallSince[i]) >= ConfirmMs) { failed = ids[i]; return Fault::Stall; }
-        }
-      } else stall[i] = false;
+      const bool reached = abs(mapping::Middle - s.position) <= tolerance;
+      const bool high = fabsf(s.currentRaw * 6.5f) >= CurrentThresholdMa;
+      // Inside the home tolerance, require current to settle as well as position.
+      if (!reached || high) { ready = false; failed = ids[i]; }
+      if (!high) { m.stall = false; continue; }
+      m.minPosition = min(m.minPosition, int(s.position));
+      m.maxPosition = max(m.maxPosition, int(s.position));
+      if (!m.stall || (!reached && m.maxPosition - m.minPosition > MovementWindow)) {
+        m.stall = true; m.stallSince = millis(); m.minPosition = m.maxPosition = s.position;
+      } else if (uint32_t(millis() - m.stallSince) >= ConfirmMs) return Fault::Stall;
     }
-    if (reached[0] && reached[1]) return Fault::None;
+    for (unsigned i = 0; i < holdCount; ++i) {
+      Fault result = checkHold(holdIds[i], holdPos[i], holds[i]);
+      if (result != Fault::None) { failed = holdIds[i]; return result; }
+      if (holds[i].missing || holds[i].over) { ready = false; failed = holdIds[i]; }
+    }
+    if (ready) return Fault::None;
     pauseStartup(FeedbackMs);
   }
-  failed = reached[0] ? 13 : 12;
   return Fault::Timeout;
 }
 static bool moveInitServo(uint8_t id, int tolerance, uint8_t holdId = 0, int holdPosition = 0) {
@@ -205,7 +203,7 @@ static bool moveInitServo(uint8_t id, int tolerance, uint8_t holdId = 0, int hol
   uint8_t failed = id;
   const uint8_t holdIds[1] = {holdId};
   const int holdPos[1] = {holdPosition};
-  Fault result = waitMove(id, mapping::Middle, tolerance, holdIds, holdPos, holdId ? 1 : 0, failed);
+  Fault result = waitMove(&id, 1, tolerance, holdIds, holdPos, holdId ? 1 : 0, failed);
   if (result != Fault::None) { latchStartupFailure(failed, result); return false; }
   return true;
 }
@@ -214,35 +212,68 @@ static bool moveInitServoPairHold(uint8_t id, int tolerance, int hold12, int hol
   uint8_t failed = id;
   const uint8_t holdIds[2] = {12, 13};
   const int holdPos[2] = {hold12, hold13};
-  Fault result = waitMove(id, mapping::Middle, tolerance, holdIds, holdPos, 2, failed);
+  Fault result = waitMove(&id, 1, tolerance, holdIds, holdPos, 2, failed);
   if (result != Fault::None) { latchStartupFailure(failed, result); return false; }
   return true;
 }
+static bool waitPower() {
+  state.startupPhase = "wait 12v";
+  const uint32_t began = millis();
+  bool stable = false;
+  uint32_t since = 0;
+  while (!state.stopped) {
+    startupService(true);
+    const uint32_t now = millis();
+    if (state.stopped || uint32_t(now - began) > PowerWaitTimeoutMs) break;
+    if (state.powerOk && state.voltage >= MinServoSupplyV) {
+      if (!stable) { stable = true; since = now; }
+      if (uint32_t(now - since) >= PowerReadyDelayMs) return true;
+    } else stable = false;
+    if (uint32_t(now - began) >= PowerWaitTimeoutMs) break;
+    delay(1);
+  }
+  latchStartupFailure(0, state.stopped ? Fault::Canceled : Fault::Communication);
+  return false;
+}
+static bool startupSnapshot(bool probePower) {
+  uint32_t began = millis();
+  uint8_t failed = 0;
+  do {
+    const uint32_t started = millis();
+    unsigned online = 0;
+    failed = 0;
+    for (unsigned i = 0; i < 5; ++i) {
+      startupService();
+      if (state.stopped) break;
+      if (busRead(i, true)) ++online;
+      else if (!failed) failed = mapping::ServoIds[i];
+    }
+    if (state.stopped) break;
+    const uint32_t now = millis();
+    if (online == 5 && uint32_t(now - started) <= MaxFeedbackAgeMs) {
+      for (unsigned i = 0; i < 5; ++i) state.snapshot.servo[i] = state.live[i];
+      state.snapshot.startedMs = started; state.snapshot.endedMs = now;
+      ++state.snapshot.number;
+      return true;
+    }
+    if (probePower && !online && state.powerOk && state.voltage < MinServoSupplyV) {
+      if (!waitPower()) return false;
+      state.startupPhase = "servo check";
+      probePower = false; began = millis();
+      continue;
+    }
+    probePower = false;
+    pauseStartup(RetryMs);
+  } while (uint32_t(millis() - began) < CommunicationWaitMs);
+  latchStartupFailure(failed, state.stopped ? Fault::Canceled : Fault::Communication);
+  return false;
+}
 static bool checkServos() {
   state.startupPhase = "servo check";
+  // Refresh the supply before deciding whether an offline bus needs the 12 V wait.
+  state.powerPolled = false;
   uint8_t failed = 0;
-  // Probe all five servos first; if none respond while 12V is clearly absent, wait instead of locking out.
-  unsigned onlineCount = 0;
-  for (unsigned i = 0; i < 5; ++i) if (busRead(i, true)) ++onlineCount;
-  if (onlineCount == 0 && state.powerOk && state.voltage < MinServoSupplyV) {
-    state.startupPhase = "wait 12v";
-    const uint32_t waitBegan = millis();
-    while (!state.stopped && state.powerOk && state.voltage < MinServoSupplyV &&
-           uint32_t(millis() - waitBegan) < PowerWaitTimeoutMs) {
-      pauseStartup(RetryMs);
-    }
-    if (state.stopped) { latchStartupFailure(0, Fault::Canceled); return false; }
-    if (state.powerOk && state.voltage < MinServoSupplyV) {
-      latchStartupFailure(0, Fault::Communication); return false;
-    }
-    pauseStartup(PowerReadyDelayMs);
-    if (state.stopped) { latchStartupFailure(0, Fault::Canceled); return false; }
-    state.startupPhase = "servo check";
-    for (unsigned i = 0; i < 5; ++i) busRead(i, true);
-  }
-  for (unsigned i = 0; i < 5; ++i) if (!state.live[i].online && !readStartup(i, true)) return false;
-  for (unsigned i = 0; i < 5; ++i) state.snapshot.servo[i] = state.live[i];
-  state.snapshot.startedMs = state.snapshot.endedMs = millis(); ++state.snapshot.number;
+  if (!startupSnapshot(true)) return false;
   Fault result = monitorCurrent(mapping::ServoIds, 5, 300, failed);
   if (result != Fault::None) { latchStartupFailure(failed, result); return false; }
   return true;
@@ -292,13 +323,15 @@ static bool trimShoulderCenter() {
   return false;
 }
 static bool centerFollower() {
-  if (!readStartup(2) || !readStartup(1)) return false;
+  if (!readShoulders()) return false;
   if (abs(state.live[1].position - mapping::Middle) > CalibCenterError) {
     latchStartupFailure(12, Fault::Hold); return false;
   }
   if (abs(state.live[1].position + state.live[2].position - 2 * mapping::Middle) <= CalibPairError)
     return true;
   // Calibration writes EEPROM: issue once (with extended timeout), then verify readback.
+  startupService();
+  if (state.stopped) { latchStartupFailure(13, Fault::Canceled); return false; }
   const Error centered = busMiddle(13);
   if (centered != Error::Ok && centered != Error::Communication) {
     latchStartupFailure(13, Fault::Range); return false;
@@ -316,6 +349,15 @@ static bool centerFollower() {
   latchStartupFailure(13, state.stopped ? Fault::Canceled : Fault::Communication);
   return false;
 }
+static bool verifyShoulders() {
+  const int a = state.live[1].position - mapping::Middle;
+  const int b = state.live[2].position - mapping::Middle;
+  // The tighter pairing threshold only selects the startup path before homing.
+  if (abs(a) <= ShoulderHomeError && abs(b) <= ShoulderHomeError && abs(a + b) <= ShoulderHoldError)
+    return true;
+  latchStartupFailure(abs(a) > ShoulderHomeError ? 12 : 13, Fault::Hold);
+  return false;
+}
 static bool protectedHome() {
   state.startupPhase = "shoulder hold";
   // Restore full startup torque limits and verify PID before moving any axis.
@@ -323,7 +365,7 @@ static bool protectedHome() {
     if (!writeStartup(StartupWrite::TorqueLimit, mapping::ServoIds[i], 1000)) return false;
     if (!writeStartup(StartupWrite::Pid, mapping::ServoIds[i])) return false;
   }
-  if (!readStartup(1) || !readStartup(2)) return false;
+  if (!readShoulders()) return false;
   const int initialPairError = abs(state.live[1].position + state.live[2].position - 2 * mapping::Middle);
   const uint8_t shoulders[] = {12, 13};
   uint8_t failed = 0;
@@ -334,14 +376,14 @@ static bool protectedHome() {
     if (!writeStartup(StartupWrite::ShouldersHold, 12)) return false;
     if (!writeStartup(StartupWrite::Torque, 12, 1)) return false;
     if (!writeStartup(StartupWrite::Torque, 13, 1)) return false;
-    if (!holdObservePair(hold12, hold13)) return false;
+    if (!holdObserve(hold12, hold13)) return false;
     state.startupPhase = "elbow home";
-    if (!moveInitServoPairHold(14, ElbowHomeError, hold12, hold13) || !holdObservePair(hold12, hold13)) return false;
+    if (!moveInitServoPairHold(14, ElbowHomeError, hold12, hold13) || !holdObserve(hold12, hold13)) return false;
     state.startupPhase = "base home";
-    if (!moveInitServoPairHold(11, BaseHomeError, hold12, hold13) || !holdObservePair(hold12, hold13)) return false;
+    if (!moveInitServoPairHold(11, BaseHomeError, hold12, hold13) || !holdObserve(hold12, hold13)) return false;
     state.startupPhase = "shoulder home";
     if (!writeStartup(StartupWrite::ShoulderCenter, 12)) return false;
-    Fault moveCheck = waitMovePair(mapping::Middle, ShoulderHomeError, failed);
+    Fault moveCheck = waitMove(shoulders, 2, ShoulderHomeError, nullptr, nullptr, 0, failed);
     if (moveCheck != Fault::None) { latchStartupFailure(failed, moveCheck); return false; }
     Fault pairCheck = monitorCurrent(shoulders, 2, 500, failed);
     if (pairCheck != Fault::None) { latchStartupFailure(failed, pairCheck); return false; }
@@ -363,7 +405,7 @@ static bool protectedHome() {
     Fault settle = monitorCurrent(leadShoulder, 1, 800, failed);
     if (settle != Fault::None) { latchStartupFailure(failed, settle); return false; }
     state.startupPhase = "shoulder pair check";
-    if (!readStartup(2) || !readStartup(1)) return false;
+    if (!readShoulders()) return false;
     if (abs(state.live[1].position - mapping::Middle) > ShoulderHomeError) {
       latchStartupFailure(12, Fault::Hold); return false;
     }
@@ -382,6 +424,7 @@ static bool protectedHome() {
     if (check != Fault::None) { latchStartupFailure(failed, check); return false; }
   }
 
+  if (!readShoulders() || !verifyShoulders()) return false;
   state.startupPhase = "gripper home";
   if (!moveInitServo(15, GripperHomeError)) return false;
   resetGrip(mapping::Middle);
@@ -396,12 +439,8 @@ bool startupRun() {
   if (!checkServos()) return false;
   if (!protectedHome()) { if (state.startup != Startup::Failed) latchStartupFailure(0, Fault::Canceled); return false; }
   state.startupPhase = "startup snapshot";
-  for (unsigned i = 0; i < 5; ++i) {
-    if (!readStartup(i, true)) return false;
-    state.snapshot.servo[i] = state.live[i];
-  }
-  state.snapshot.startedMs = state.snapshot.endedMs = millis(); ++state.snapshot.number;
-  seedTargets();
+  if (!startupSnapshot(false) || !verifyShoulders()) return false;
+  seedTargets(true);
   if (!state.targetsReady) { latchStartupFailure(0, Fault::Range); return false; }
   state.startup = Startup::Ready; state.startupPhase = "ready";
   event("startup_ready");

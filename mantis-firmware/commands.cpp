@@ -21,9 +21,10 @@ static Error motionParameters(JsonObjectConst c, bool degrees, uint16_t &speed, 
 void fillStatus(JsonDocument &out) {
   out["T"] = 1051;
   const Snapshot &snapshot = state.snapshot;
+  // T1051 reports time since completion. Motion checks still use the oldest sample.
   const uint32_t age = snapshot.number ? uint32_t(millis() - snapshot.endedMs) : uint32_t(millis());
   int16_t raw[5]; uint8_t online = 0;
-  bool valid = mapping::active && snapshot.number && age <= 150;
+  bool valid = mapping::active && snapshot.number && age <= MaxFeedbackAgeMs;
   for (unsigned i = 0; i < 5; ++i) {
     raw[i] = snapshot.servo[i].position;
     if (snapshot.servo[i].online) online |= uint8_t(1U << i); else valid = false;
@@ -49,7 +50,7 @@ void fillDetailedStatus(JsonDocument &out) {
   out["active_gripper_profile"] = mapping::active ? mapping::active->name : nullptr;
   out["sample"] = state.snapshot.number; out["sample_start_ms"] = state.snapshot.startedMs;
   out["sample_end_ms"] = state.snapshot.endedMs; out["age_ms"] = uint32_t(millis() - state.snapshot.startedMs);
-  int16_t raw[5]; bool valid = mapping::active && state.snapshot.number && uint32_t(millis() - state.snapshot.startedMs) <= 150;
+  int16_t raw[5]; bool valid = mapping::active && state.snapshot.number && uint32_t(millis() - state.snapshot.startedMs) <= MaxFeedbackAgeMs;
   for (unsigned i = 0; i < 5; ++i) { raw[i] = state.snapshot.servo[i].position; valid = valid && state.snapshot.servo[i].online; }
   double q[4], legacy[4]; mapping::fromServos(raw, q); mapping::legacyFeedback(raw, legacy);
   out["valid"] = valid;
@@ -252,18 +253,9 @@ static Error dispatch(int t, JsonObjectConst c, Source source, JsonDocument &out
     if (maintenanceBusy()) return Error::Busy;
     int id, next = 0;
     REQUIRE(integerField(c, t == 501 ? "raw" : "id", t == 501 ? 1 : 11, t == 501 ? 253 : 15, id));
-    if (t == 501) {
-      REQUIRE(integerField(c, "new", 1, 253, next));
-      if (id == next) return Error::Range;
-      if (!busPing(id)) return Error::Communication;
-      if (busPing(next)) return Error::Exists;
-    } else if (!busPing(id)) {
-      return Error::Communication;
-    }
-    // Factory recovery must remain possible when one of the expected IDs is absent.
-    busTorque(254, false);
-    REQUIRE(t == 501 ? busChangeId(id, next) : busMiddle(id));
-    latchStartupFailure(id, Fault::Maintenance); out["reboot_required"] = true; return Error::Ok;
+    if (t == 501) REQUIRE(integerField(c, "new", 1, 253, next));
+    REQUIRE(busMaintenance(id, next));
+    out["reboot_required"] = true; return Error::Ok;
   }
   case 504: {
     bool factory; REQUIRE(boolField(c, "factory", factory)); if (!factory || source != Source::Serial) return Error::TaskForbidden;

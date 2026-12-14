@@ -261,11 +261,13 @@ static void finishTask(TaskPhase phase, Error result) {
   if (state.bootTask && state.startup == Startup::Ready && mapping::active) {
     Error torqueResult = Error::Communication;
     for (int attempt = 0; attempt < 3; ++attempt) {
-      torqueResult = busTorqueLimit(15, mapping::active->normalTorque);
+      torqueResult = busTorqueLimit(15, mapping::active->normalTorque, true);
       if (torqueResult != Error::Communication) break;
     }
     if (torqueResult != Error::Ok) {
       state.taskPhase = phase = TaskPhase::Failed; state.taskError = result = torqueResult;
+      state.startupPhase = "boot gripper torque";
+      latchStartupFailure(15, Fault::Communication);
     }
   }
   event(phase == TaskPhase::Done ? "task_done" : (phase == TaskPhase::Stopped ? "task_stopped" : "task_failed"), result, state.taskStep);

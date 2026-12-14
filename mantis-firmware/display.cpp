@@ -8,7 +8,7 @@ static INA219_WE power(0x42);
 static Adafruit_SSD1306 oled(128, 32, &Wire, -1);
 static bool oledReady = false, powerReady = false;
 static int transferOffset = -1;
-static uint32_t lastDisplay = 0, lastPower = 0;
+static uint32_t lastDisplay = 0;
 void displayInit() {
   Wire.begin(32, 33);
   Wire.setTimeOut(5);
@@ -21,9 +21,8 @@ void displayInit() {
     power.setShuntSizeInOhms(0.01); // Physical board baseline.
   }
 }
-void powerTick() {
-  if (!powerReady || (lastPower && uint32_t(millis() - lastPower) < 1000)) return;
-  lastPower = millis();
+void samplePower() {
+  if (!powerReady) return;
   Wire.beginTransmission(0x42);
   if (Wire.endTransmission() != 0) { state.powerOk = false; return; }
   state.voltage = power.getBusVoltage_V() + power.getShuntVoltage_mV() / 1000;

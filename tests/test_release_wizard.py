@@ -1,6 +1,7 @@
 """Wizard flows use fake hardware; Linux PTYs exercise real serial framing."""
 
 from contextlib import nullcontext
+import errno
 import io
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -246,6 +248,130 @@ class WizardTests(unittest.TestCase):
         self.backend.flash.assert_not_called()
 
 
+class SerialQueryTests(unittest.TestCase):
+    """Deterministic reads and timing on all platforms. The PTY test also uses real Linux ioctls."""
+    def setUp(self):
+        backend = Mock()
+        backend.locked_device.side_effect = lambda port: nullcontext()
+        self.host = wizard.Host(Path("/release"), backend)
+        self.now = 0.0
+        self.os = SimpleNamespace(O_RDWR=1, O_NOCTTY=2, O_NONBLOCK=4, O_CLOEXEC=8,
+                                  open=Mock(return_value=42), close=Mock(), read=Mock(return_value=b""),
+                                  write=Mock(side_effect=lambda fd, data: len(data)))
+        self.fcntl = SimpleNamespace(LOCK_EX=1, LOCK_NB=2, flock=Mock(), ioctl=Mock())
+        flags = ("IGNBRK BRKINT PARMRK ISTRIP INLCR IGNCR ICRNL IXON OPOST CSIZE PARENB CSTOPB "
+                 "HUPCL CS8 CLOCAL CREAD ECHO ECHONL ICANON ISIG IEXTEN B115200 TIOCM_DTR TIOCM_RTS")
+        self.tty = SimpleNamespace(**{key: 1 << i for i, key in enumerate(flags.split())},
+                                   TIOCMBIC=10, TIOCEXCL=11, TIOCNXCL=12, TCSANOW=0, TCIFLUSH=0,
+                                   VMIN=0, VTIME=1, error=type("TerminalError", (Exception,), {}),
+                                   tcgetattr=Mock(return_value=[0, 0, 0, 0, 0, 0, [0, 0]]),
+                                   tcsetattr=Mock(), tcflush=Mock())
+        self.select = Mock(side_effect=lambda r, w, x, t: (r, w, []))
+        modules = patch.multiple(wizard, os=self.os, fcntl=self.fcntl, termios=self.tty,
+                                 time=SimpleNamespace(monotonic=lambda: self.now),
+                                 select=SimpleNamespace(select=self.select))
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def query(self, timeout=0.2):
+        return self.host.query(PORT, {"T": 606}, timeout=timeout)
+
+    def requests(self):
+        return [c.args[1] for c in self.fcntl.ioctl.call_args_list]
+
+    def test_partial_io_noise_oversized_line_and_multiple_replies(self):
+        sent = bytearray()
+
+        def write(fd, data):
+            if self.os.write.call_count == 1:
+                raise BlockingIOError()
+            sent.extend(data[:3])
+            return len(data[:3])
+
+        self.os.write.side_effect = write
+        bad = json.dumps(OLD).encode()
+        good = json.dumps(INFO).encode()
+        self.os.read.side_effect = [BlockingIOError(), b"x" * 4096, b"x" * 4096, b"x",
+                                    bad + b'\n{"T":1051,"on":31}\n' + good[:5],
+                                    good[5:] + b"\r\n" + bad + b"\n"]
+        self.assertEqual(self.query(), INFO)
+        self.assertEqual(sent, b'{"T": 606}\n')
+        self.assertEqual(self.requests(), [10, 11, 12])
+        self.os.close.assert_called_once_with(42)
+
+    def test_busy_flock_does_not_clear_exclusivity(self):
+        self.fcntl.flock.side_effect = BlockingIOError()
+        with self.assertRaises(BlockingIOError):
+            self.query()
+        self.fcntl.ioctl.assert_not_called()
+        self.os.close.assert_called_once_with(42)
+
+    def test_unsupported_exclusive_and_eof(self):
+        self.fcntl.ioctl.side_effect = [OSError(errno.ENOTTY, "no modem"), OSError(errno.EINVAL, "no excl")]
+        self.assertIsNone(self.query())
+        self.assertEqual(self.requests(), [10, 11])
+        self.os.read.assert_called_once()
+        self.os.close.assert_called_once_with(42)
+
+    def test_missing_unlock_constant_skips_exclusive(self):
+        del self.tty.TIOCNXCL
+        self.assertIsNone(self.query())
+        self.assertEqual(self.requests(), [10])
+        self.os.close.assert_called_once_with(42)
+
+    def test_missing_modem_controls_fails_before_open(self):
+        del self.tty.TIOCMBIC
+        with self.assertRaises(OSError) as failure:
+            self.query()
+        self.assertEqual(failure.exception.errno, errno.ENOSYS)
+        self.os.open.assert_not_called()
+
+    def test_interrupt_during_unlock_still_closes_fd(self):
+        self.fcntl.ioctl.side_effect = [0, 0, KeyboardInterrupt()]
+        with self.assertRaises(KeyboardInterrupt):
+            self.query()
+        self.os.close.assert_called_once_with(42)
+
+    def test_termios_exception_and_flush_exception_release_owned_resources(self):
+        self.tty.tcsetattr.side_effect = self.tty.error(errno.EIO, "not a tty")
+        with self.assertRaises(OSError):
+            self.query()
+        self.assertEqual(self.requests(), [])
+        self.os.close.assert_called_once_with(42)
+        self.os.close.reset_mock()
+        self.tty.tcsetattr.side_effect = None
+        self.tty.tcflush.side_effect = OSError(errno.EIO, "disconnected")
+        with self.assertRaises(OSError):
+            self.query()
+        self.assertEqual(self.requests(), [10, 11, 12])
+        self.os.close.assert_called_once_with(42)
+
+    def test_timeout_budget_covers_writes_and_reads_together(self):
+        def select(r, w, x, delay):
+            self.now += delay
+            return [], w, []
+
+        self.select.side_effect = select
+        self.assertIsNone(self.query(0))
+        self.os.open.assert_not_called()
+        self.assertIsNone(self.query(0.15))
+        self.assertAlmostEqual(self.now, 0.15)
+        self.os.write.assert_called_once()
+        self.os.read.assert_not_called()
+        self.os.close.assert_called_once_with(42)
+
+    def test_write_stall_and_late_writability_cannot_send_command(self):
+        def select(r, w, x, delay):
+            self.now += delay
+            return [], w if self.now >= 0.2 else [], []
+
+        self.select.side_effect = select
+        self.assertIsNone(self.query())
+        self.assertAlmostEqual(self.now, 0.2)
+        self.os.write.assert_not_called()
+        self.os.close.assert_called_once_with(42)
+
+
 class HostTests(unittest.TestCase):
     def test_discovery_prefers_by_id_deduplicates_and_marks_cp210x(self):
         host = wizard.Host(Path("/release"), flash)
@@ -316,6 +442,8 @@ class HostTests(unittest.TestCase):
         self.assertEqual(setattrs[0][2] & termios.HUPCL, 0)
         tiocmbic = [arg for _, req, arg in ioctls if req == termios.TIOCMBIC]
         self.assertEqual(tiocmbic, [struct.pack("i", termios.TIOCM_DTR | termios.TIOCM_RTS)])
+        self.assertEqual([req for _, req, _ in ioctls],
+                         [termios.TIOCMBIC, termios.TIOCEXCL, termios.TIOCNXCL])
         close_fd.assert_called_once_with(77)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Requires Linux termios/ioctl")
@@ -334,7 +462,7 @@ class HostTests(unittest.TestCase):
              patch.object(wizard.fcntl, "ioctl", return_value=0), \
              patch.object(wizard.select, "select", side_effect=lambda r, w, x, t: ([], w, [])), \
              patch.object(wizard.os, "write", side_effect=lambda fd, data: len(data)):
-            self.assertIsNone(host.query(PORT, {"T": 606}, timeout=0))
+            self.assertIsNone(host.query(PORT, {"T": 606}, timeout=0.005))
         close_fd.assert_called_once_with(88)
 
     def test_hard_reset_pulses_rts_with_dtr_deasserted(self):
@@ -403,6 +531,14 @@ class HostTests(unittest.TestCase):
             with self.subTest(command=command):
                 master, slave = pty.openpty()
                 port, received, errors = os.ttyname(slave), [], []
+                first_part_read = threading.Event()
+                real_read = os.read
+
+                def read_with_barrier(fd, size):
+                    data = real_read(fd, size)
+                    if fd != master and b"{" in data:
+                        first_part_read.set()
+                    return data
 
                 def firmware():
                     try:
@@ -410,10 +546,12 @@ class HostTests(unittest.TestCase):
                         while b"\n" not in data:
                             if not select.select([master], [], [], 3)[0]:
                                 raise TimeoutError("No request received on PTY")
-                            data += os.read(master, 4096)
+                            data += real_read(master, 4096)
                         received.append(json.loads(data.split(b"\n")[0]))
                         frame = json.dumps(response).encode() + b"\n"
                         os.write(master, b"boot noise\n" + frame[:12])
+                        if not first_part_read.wait(2):
+                            raise TimeoutError("Host did not consume partial reply")
                         os.write(master, frame[12:])
                     except Exception as error:
                         errors.append(error)
@@ -421,12 +559,16 @@ class HostTests(unittest.TestCase):
                 worker = threading.Thread(target=firmware, daemon=True)
                 try:
                     worker.start()
-                    self.assertEqual(host.query(port, command, timeout=2), response)
+                    with patch.object(wizard.os, "read", side_effect=read_with_barrier):
+                        self.assertEqual(host.query(port, command, timeout=2), response)
                     worker.join(4)
                     self.assertFalse(worker.is_alive())
                     self.assertFalse(errors, errors)
                     self.assertEqual(received, [command])
+                    # The original slave is still open. A leaked TIOCEXCL would block re-opening it.
+                    os.close(os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK))
                 finally:
+                    first_part_read.set()
                     os.close(master)
                     os.close(slave)
 

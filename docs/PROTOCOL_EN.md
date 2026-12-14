@@ -120,7 +120,7 @@ Successful serial `T101`, `T102`, `T106`, `T121`, `T122`, and `T123` commands ar
 
 A successful `T105` returns only the compact `T1051` data frame, without `ok` or `code`.
 
-When serial transmit space is insufficient, a command that requires a response is rejected before execution and the firmware attempts to return `E_BUSY`. If even the error response cannot be queued, it is dropped, so the client must also handle response timeouts. `T0` and the successful quiet high-rate commands bypass this transmit-capacity admission check and continue to apply their own parameter and state validation; any response they need to send can still be dropped when the queue is full.
+When serial transmit space is insufficient, a command that requires a response is rejected before execution and the firmware attempts to return `E_BUSY`. If even the error response cannot be queued, it is dropped, so the client must also handle response timeouts. Emergency and safety-control commands (`T0`, `T243`, `T600`, and `T210` with `cmd:0` torque release) and the successful quiet high-rate commands bypass this transmit-capacity admission check and continue to apply their own parameter and state validation; any response they need to send can still be dropped when the queue is full.
 
 ### 1.5 Asynchronous Events
 
@@ -250,7 +250,7 @@ Example:
 
 This command stops jogging and tasks, clears the smart-grip process, and sets `stopped` to true. The hold method and return value depend on startup state:
 
-- `startup=2` (`Ready`): the firmware uses feedback from all five online servos whose sample start is no more than 100 ms old, applies the common mapping and target-limit validation, and synchronously writes hold targets. If feedback is missing or stale, the mapping is unavailable, or the measured pose cannot be converted to a valid target, it instead attempts to hold each torque-enabled servo individually and returns `E_STALE_STATE`. This error can therefore also indicate that a measured position is outside command limits.
+- `startup=2` (`Ready`): the firmware uses feedback from all five online servos whose sample start is no more than 150 ms old, clamps minor endpoint overshoot up to `30 ticks`, and synchronously writes hold targets through the common mapping. If feedback is missing or stale, it attempts to hold each torque-enabled servo individually and returns `E_STALE_STATE`. If feedback is fresh but physically beyond command limits by more than `30 ticks`, it holds the current physical positions individually and returns that hold result (`OK` on success).
 - Other startup states: the firmware immediately attempts to hold each torque-enabled servo individually and returns the operation result, which can be `OK`, `E_NOT_READY`, `E_SERVO_COMM`, or `E_RANGE`. Individual holding accepts measured positions anywhere in the native single-turn range `0..4095`, even outside normal motion-command limits, and never enables a servo whose torque is already released.
 
 Once stop processing begins, `stopped` is true regardless of the return value. Use both the response and measured feedback to determine whether hold writes succeeded.
@@ -485,7 +485,7 @@ Use this command for connection setup and capability discovery. The response inc
 Response excerpt:
 
 ```json
-{"product":"Mantis","firmware":"1.1.0","protocol":"json-v1","mapping":"mantis-urdf-v1","startup":2,"host_init_pending":true,"active_gripper_profile":"GRIPPER_A_V1","max_frame":768,"baud":115200,"T":606,"ok":true,"code":"OK"}
+{"product":"Mantis","firmware":"1.2.0","protocol":"json-v1","mapping":"mantis-urdf-v1","startup":2,"host_init_pending":true,"active_gripper_profile":"GRIPPER_A_V1","max_frame":768,"baud":115200,"T":606,"ok":true,"code":"OK"}
 ```
 
 Clients should use the returned `joint_limits` and `raw_limits` directly. Endpoints are emitted with enough double precision to be submitted back to motion commands unchanged.
@@ -547,7 +547,7 @@ Operate only gripper servo 15:
 | `cmd` | `0` disables torque, `1` enables torque |
 | `id` | Optional: `11..15` or broadcast value `254`; default `254` |
 
-Enabling torque requires startup state `Ready` with no active task or asynchronous storage edit. The firmware first takes feedback from all five online servos whose sample start is no more than 100 ms old, applies the common mapping and target-limit validation, synchronously writes hold targets to all five servos, and only then enables torque for the specified `id`. Even when enabling one servo, the command requires valid group feedback and updates the targets of other servos, which can alter motion already in progress.
+Enabling torque requires startup state `Ready` with no active task or asynchronous storage edit. The firmware first takes feedback from all five online servos whose sample start is no more than 150 ms old (clamping minor endpoint overshoot up to `30 ticks`), applies the common mapping and target-limit validation, synchronously writes hold targets to all five servos, and only then enables torque for the specified `id`. Even when enabling one servo, the command requires valid group feedback and updates the targets of other servos, which can alter motion already in progress.
 
 Missing or stale group feedback, an invalid mapping, or a measured pose that cannot be converted to a valid target returns `E_STALE_STATE` and leaves torque disabled. Startup failure returns `E_STARTUP_LOCKED`, and incomplete startup returns `E_NOT_READY`; disabling torque remains allowed.
 
@@ -579,7 +579,7 @@ Specify I and D together:
 {"T":109,"i":0,"d":32}
 ```
 
-This command writes `P=16` to all five servos. `I` defaults to `0`, and omitted `D` remains unchanged. If supplied, `i` and `d` each accept `0..254`.
+This command restores firmware default proportional gains: `P=32` for arm servos 11–14 and `P=16` for gripper servo 15. `I` defaults to `0`, and omitted `D` remains unchanged. If supplied, `i` and `d` each accept `0..254`.
 
 ### 5.6 `T503`: Set PID by Physical ID
 
@@ -805,7 +805,7 @@ Example:
 {"T":223,"name":"demo","spd":600,"acc":20}
 ```
 
-`spd` accepts `0..4096`; `acc` is optional, accepts `0..254`, and defaults to 10. The firmware requires complete feedback from all five servos no more than 100 ms old, converts the current pose into a round-trip-safe `T102` radian step, and appends it. Missing or stale feedback returns `E_STALE_STATE`. The saved result is always a four-joint radian target.
+`spd` accepts `0..4096`; `acc` is optional, accepts `0..254`, and defaults to 10. The firmware requires complete feedback from all five servos no more than 150 ms old (clamping minor endpoint overshoot up to `30 ticks`), converts the current pose into a round-trip-safe `T102` radian step, and appends it. Missing, stale, or far-out-of-range feedback returns `E_STALE_STATE`. The saved result is always a four-joint radian target.
 
 ### 7.5 `T224`: Append a Delay Step
 
@@ -1184,9 +1184,9 @@ Change bus servo ID 1 to ID 15:
 {"T":501,"raw":1,"new":15}
 ```
 
-`raw` is the current ID and `new` is the new ID. Both accept `1..253` and must differ. The firmware first releases torque on the five expected servos, verifies that the current ID exists and the new ID is unused, writes EEPROM, and verifies communication through the new ID.
+`raw` is the current ID and `new` is the new ID. Both accept `1..253` and must differ. The firmware first verifies that the current ID responds and the new ID is unused, releases torque on online servos and the target servo, verifies torque release, then writes EEPROM and verifies communication through the new ID.
 
-As soon as an ID write might have occurred, the firmware locks startup state to prevent motion with an uncertain ID. A successful response contains `reboot_required:true`, and the device must then restart. An occupied new ID returns `E_EXISTS`.
+As soon as torque release begins, the firmware locks startup state (`fault="maintenance"`), requiring a restart before further use even if torque verification or the ID write subsequently fails. A successful response contains `reboot_required:true`. An occupied new ID returns `E_EXISTS`.
 
 ### 11.2 `T502`: Set the Current Position as Servo Center
 
@@ -1196,7 +1196,7 @@ Example:
 {"T":502,"id":13}
 ```
 
-`id` accepts `11..15`. The firmware first releases torque on all five servos, then invokes servo center calibration. This operation writes the mechanical zero and locks startup state. A successful response contains `reboot_required:true`, and the device must restart before further use.
+`id` accepts `11..15`. The firmware first verifies that the target servo responds, releases torque on online servos and the target servo, verifies torque release, and invokes servo center calibration. As soon as torque release begins, the firmware locks startup state (`fault="maintenance"`), requiring a restart before further use even if a subsequent step fails. A successful response contains `reboot_required:true`.
 
 ### 11.3 `T504`: Bounded Raw Position Command
 
@@ -1226,10 +1226,10 @@ Example:
 `id` accepts `1..253` and can locate a servo that is not yet part of the standard 11..15 configuration. Online response example:
 
 ```json
-{"servo":{"id":13,"online":true,"position":2047,"speed":0,"load":0,"current_raw":0,"voltage_raw":120,"temperature_c":32,"mode":0,"torque":1},"T":506,"ok":true,"code":"OK"}
+{"servo":{"id":13,"online":true,"alarm":0,"position":2047,"speed":0,"load":0,"current_raw":0,"voltage_raw":120,"temperature_c":32,"mode":0,"torque":1,"p":32,"i":0,"d":32},"T":506,"ok":true,"code":"OK"}
 ```
 
-When offline, `servo.online=false` and the command result is `E_SERVO_COMM`. Startup, a task, jogging, or a storage edit returns `E_BUSY`.
+`alarm` is the servo hardware status alarm bitmask captured from the feedback read (`0` when clear). When offline, `servo.online=false` and the command result is `E_SERVO_COMM`. Startup, a task, jogging, or a storage edit returns `E_BUSY`.
 
 ## 12. Diagnostics, Reset, and Restart
 
@@ -1313,9 +1313,11 @@ Once restart is pending, only `T0`, `T104`, `T105`, `T606`, and `T600` are allow
 
 ## 13. Startup Protection and Fault Semantics
 
-After power-on, the firmware reads the gripper configuration, checks communication with all five servos, checks overcurrent, establishes protected shoulder holding, homes the elbow, base, shoulder, follower, and gripper, applies torque limits, and initializes feedback. Serial queries and stop commands remain serviced during startup.
+After power-on, the firmware reads the gripper configuration, waits for 12 V supply when absent (up to `15 s` in `wait 12v` while all five servos are offline and valid bus voltage telemetry is below `6.0 V`), checks communication and overcurrent across all five servos, restores startup torque limits and verifies default PID gains (`P=32, I=0` for arm servos 11–14; `P=16, I=0` for gripper servo 15), establishes protected shoulder holding, homes the elbow, base, shoulder, and gripper (running single-shoulder trimming and follower center calibration when initial shoulder pairing residual exceeds `35 ticks`), and initializes feedback. Serial queries and stop commands remain serviced during startup.
 
-A startup failure:
+If runtime 12 V power loss is confirmed (valid bus voltage below `6.0 V` with all five servos offline for `200 ms`, or all five servos continuously offline for `1000 ms`), the firmware also latches a fault (`phase="power lost"`).
+
+A startup failure or runtime power-loss latch:
 
 - Enters `startup=3`, sets stopped state, and stops jogging and tasks.
 - Makes a best-effort attempt to hold the measured positions of torque-enabled servos without automatically releasing torque.
@@ -1328,7 +1330,7 @@ A startup failure:
 | --- | --- |
 | `none` | No fault |
 | `jam/overcurrent` | Stall or sustained overcurrent |
-| `communication` | Servo communication failure |
+| `communication` | Servo communication failure, 12 V supply wait timeout (`wait 12v`), failure to restore normal gripper torque limit after the `boot` task (`boot gripper torque`), or runtime 12 V power loss (`power lost`) |
 | `move timeout` | Protected homing did not arrive within its deadline |
 | `shoulder hold` | Shoulder hold error exceeded its limit |
 | `canceled` | Startup was canceled by stop or torque release |

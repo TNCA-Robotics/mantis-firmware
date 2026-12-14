@@ -838,10 +838,16 @@ run("measured endpoint overshoot clamps cleanly in seedTargets T0 T210 T223 and 
   // Large overshoot (> 30 ticks): T0 holds actual pose instead of trapping host in E_STALE_STATE.
   fakebus::devices[15].pos=3260; refresh();
   VERIFY(command(R"({"T":0})")==Error::Ok && state.target[4]==3260);
-  // Legacy gripper homing to 2049 (+1 over 2048) must not brick startup.
+  // Legacy gripper homing to 2049 (+1 over 2048) must not brick startup; homed goal stays 2047.
   reset(false); fakenvs::strings["gripper_profile"]="LEGACY_GRIPPER_V1";
   fakebus::blockedId=15; fakebus::devices[15].pos=2049;
-  VERIFY(startupRun() && state.startup==Startup::Ready && state.target[4]==2048);
+  VERIFY(startupRun() && state.startup==Startup::Ready && state.target[4]==mapping::Middle);
+  // First gripper-only T106 after startup must retain homed arm goals rather than feeding gravity droop.
+  reset(false); fakebus::blockedId=14; fakebus::devices[14].pos=2047+15;
+  VERIFY(startupRun() && state.startup==Startup::Ready && state.target[3]==mapping::Middle);
+  VERIFY(command(R"({"T":106,"cmd":0.5,"spd":600,"acc":20})")==Error::Ok);
+  VERIFY(fakebus::devices[11].goal==mapping::Middle && fakebus::devices[12].goal==mapping::Middle &&
+         fakebus::devices[13].goal==mapping::Middle && fakebus::devices[14].goal==mapping::Middle);
 });
 run("v1.2 reliability fixes: PID read guard, T506 PID inspect, torque diagnostics, boot torque, emergency bypass, T501/T502 precheck",[]{
   // 1. busPid must not unlock EEPROM when register read fails.
@@ -862,9 +868,11 @@ run("v1.2 reliability fixes: PID read guard, T506 PID inspect, torque diagnostic
   // 3. busTorque success keeps diagnosticsOk valid (no torque_enabled null dropout).
   reset(); VERIFY(state.live[0].diagnosticsOk);
   VERIFY(busTorque(11,false)==Error::Ok && state.live[0].diagnosticsOk && state.live[0].torque==0);
-  // 4. boot gripper torque failure does not brick Startup::Ready.
+  // 4. An unconfirmed boot torque limit must block motion after reconnection.
   reset(); fakebus::online.erase(15); startBootTask(); waitTask();
-  VERIFY(state.taskPhase==TaskPhase::Failed && state.startup==Startup::Ready);
+  VERIFY(state.taskPhase==TaskPhase::Failed && state.startup==Startup::Failed && state.faultServo==15);
+  fakebus::online.insert(15);
+  VERIFY(command(step())==Error::StartupLocked);
   // 5. T501/T502 validate ID before releasing arm torque.
   reset(); fakebus::operations.clear();
   VERIFY(command(R"({"T":501,"raw":12,"new":12})")==Error::Range && fakebus::operations.empty());
@@ -902,6 +910,287 @@ run("runtime 12v power loss latches power lost without false-tripping on brief g
   // Without INA219 (powerOk=false), sustained all-5 offline >= 1000ms also latches power lost.
   reset(); state.powerOk=false; fakebus::online.clear(); ticks(1100);
   VERIFY(state.startup==Startup::Failed && std::string(state.startupPhase)=="power lost");
+});
+run("boot torque readback failure locks either gripper and allows maintenance",[]{
+  for(auto profile : {&mapping::GripperA, &mapping::LegacyGripper}) {
+    reset(false); fakenvs::strings["gripper_profile"]=profile->name;
+    VERIFY(startupRun()); fakebus::limitFailures[15]=3;
+    startBootTask(); waitTask();
+    VERIFY(fakebus::limitFailures[15]==0 && state.startup==Startup::Failed && state.faultServo==15);
+    VERIFY(state.gripTorque==-1 && fakebus::devices[15].limit==1000);
+    VERIFY(command(step())==Error::StartupLocked && command(R"({"T":999})")==Error::StartupLocked);
+    VERIFY(command(R"({"T":104})")==Error::Ok && command(R"({"T":210,"cmd":0})")==Error::Ok);
+  }
+  reset(false); VERIFY(startupRun()); fakebus::limitFailures[15]=2;
+  startBootTask(); waitTask();
+  VERIFY(state.startup==Startup::Ready && state.taskPhase==TaskPhase::Done && fakebus::devices[15].limit==300);
+  reset(); fakebus::limitFailures[15]=1;
+  VERIFY(busTorqueLimit(15,300)==Error::Communication && state.gripTorque==-1);
+  fakebus::ignoredLimit=15;
+  VERIFY(busTorqueLimit(15,300)==Error::Communication && state.gripTorque==-1);
+  fakebus::ignoredLimit=0;
+  VERIFY(busTorqueLimit(15,300)==Error::Ok);
+  fakebus::devices[15].limit=1000; // A servo reset can invalidate a matching cached value.
+  startBootTask(); waitTask(); VERIFY(fakebus::devices[15].limit==300);
+});
+run("alarm bits preserve SmartGrip, actual-position hold, release and diagnostic reads",[]{
+  reset(); auto &gripper=fakebus::devices[15];
+  fakebus::blockedId=15; gripper.load=220;
+  VERIFY(command(R"({"T":106,"cmd":0.5,"spd":600,"acc":20})")==Error::Ok && gripper.limit==400);
+  gripper.alarm=32;
+  ticks(450);
+  VERIFY(state.grip==Grip::Holding && state.gripTorque==180 && gripper.limit==180);
+  const auto writes=fakebus::operations.size();
+  VERIFY(busTorqueLimit(15,180,true)==Error::Ok && fakebus::operations.size()==writes);
+  VERIFY(command(R"({"T":506,"id":15})")==Error::Ok);
+  StaticJsonDocument<1024> inspect; VERIFY(!deserializeJson(inspect,reply));
+  VERIFY(inspect["servo"]["alarm"]==32 && inspect["servo"]["torque"]==1);
+  gripper.pos=3231; refresh(); // Force T0 down the per-servo hold path.
+  VERIFY(command(R"({"T":0})")==Error::Ok && gripper.goal==3231);
+  VERIFY(command(R"({"T":210,"id":15,"cmd":0})")==Error::Ok && busReadTorque(15)==0);
+  gripper.alarm=5;
+  fakebus::ignoredLimit=15;
+  VERIFY(busTorqueLimit(15,300)==Error::Communication && gripper.limit==180);
+  fakebus::online.erase(15);
+  VERIFY(busReadTorque(15)==-1 && busTorque(15,false)==Error::Communication);
+});
+run("alarm status does not invalidate PID, EEPROM lock or maintenance readback",[]{
+  reset(); fakebus::devices[12].alarm=1; fakebus::devices[15].alarm=32;
+  VERIFY(busPid(12,24,0)==Error::Ok && fakebus::devices[12].locked && fakebus::devices[12].p==24);
+  VERIFY(busPid(12,24,0)==Error::Ok && fakebus::eepromUnlocks==1);
+  VERIFY(command(R"({"T":502,"id":15})")==Error::Ok);
+  VERIFY(fakebus::shoulderAtCalibration.size()==1 && fakebus::devices[15].torque==0);
+  reset(); fakebus::devices[15].alarm=32; fakebus::torqueFailures[15]=1;
+  VERIFY(command(R"({"T":502,"id":15})")==Error::Communication && fakebus::shoulderAtCalibration.empty());
+});
+run("PID failures never skip relock or rewrite unchanged registers",[]{
+  reset(); fakebus::unlockAckLost=1;
+  VERIFY(busPid(12,22,0)==Error::Communication && fakebus::devices[12].locked);
+  VERIFY(fakebus::registerWrites[21]==0);
+  fakebus::lockFailures=2;
+  VERIFY(busPid(12,22,0)==Error::Communication && !fakebus::devices[12].locked);
+  VERIFY(busPid(12,22,0)==Error::Ok && fakebus::devices[12].locked);
+  VERIFY(fakebus::registerWrites[21]==1 && fakebus::registerWrites[23]==0);
+  fakebus::ignoredRegister=22;
+  VERIFY(busPid(12,22,5,17)==Error::Communication && fakebus::devices[12].locked);
+  fakebus::ignoredRegister=0;
+  VERIFY(busPid(12,22,5,17)==Error::Ok && fakebus::registerWrites[23]==1 && fakebus::registerWrites[22]==2);
+  reset(false); fakebus::devices[12].p=16; fakebus::lockFailures=200;
+  VERIFY(!startupRun() && state.faultServo==12 && fakebus::registerWrites[21]==1);
+});
+run("maintenance preflight, partial release and factory recovery",[]{
+  reset(); fakebus::pingFailures[13]=1;
+  VERIFY(command(R"({"T":501,"raw":12,"new":13})")==Error::Exists && fakebus::operations.empty());
+  reset(); fakebus::online.erase(12);
+  VERIFY(command(R"({"T":501,"raw":12,"new":42})")==Error::Communication && fakebus::operations.empty());
+  for(int failed : {12,15}) {
+    reset(); fakebus::torqueFailures[failed]=1;
+    VERIFY(command(R"({"T":502,"id":15})")==Error::Communication);
+    VERIFY(fakebus::shoulderAtCalibration.empty() && state.startup==Startup::Failed);
+    VERIFY(command(step())==Error::StartupLocked);
+  }
+  reset(); fakebus::torqueFailures[12]=1;
+  VERIFY(command(R"({"T":501,"raw":12,"new":42})")==Error::Communication);
+  VERIFY(state.startup==Startup::Failed && fakebus::eepromUnlocks==0);
+  reset(); fakebus::online.erase(15); fakebus::online.insert(42);
+  VERIFY(command(R"({"T":501,"raw":42,"new":15})")==Error::Ok);
+  VERIFY(fakebus::online.count(15) && !fakebus::online.count(42) && fakebus::devices[15].locked);
+  VERIFY(!fakebus::devices[15].torque && state.startup==Startup::Failed);
+});
+run("overcurrent inside relaxed home tolerances stops before the next axis",[]{
+  for(int id : {11,12,13,14,15}) {
+    reset(false); fakebus::blockedId=id; fakebus::currentWhenBlocked=400;
+    if(id==14) fakebus::devices[id].pos=2047+140;
+    // Inject shoulder current only during the move, after the initial hold observation.
+    if(id==12 || id==13) {
+      fakebus::currentWhenBlocked=0;
+      fakebus::onFeedback=[](int servo){
+        if(servo==fakebus::blockedId && !strcmp(state.startupPhase,"shoulder home"))
+          fakebus::devices[servo].current=400;
+      };
+    }
+    VERIFY(!startupRun() && state.fault==Fault::Stall && state.faultServo==id);
+    if(id==14) VERIFY(!strcmp(state.startupPhase,"elbow home"));
+    if(id==11) VERIFY(!strcmp(state.startupPhase,"base home"));
+  }
+  for(uint32_t duration : {249U,250U,251U}) {
+    reset(false); fakebus::devices[14].pos=2187; fakebus::blockedId=14; fakebus::currentWhenBlocked=400;
+    static uint32_t first, lastHigh; first=0; lastHigh=duration;
+    fakebus::onFeedback=[](int id){
+      if(id!=14 || strcmp(state.startupPhase,"elbow home")) return;
+      if(!first) first=millis();
+      // Align the final high sample with the exact boundary despite the 20 ms polling period.
+      if(millis()-first==240) fakeMs+=lastHigh-240;
+      if(millis()-first>lastHigh) fakebus::devices[id].current=0;
+    };
+    VERIFY(startupRun()==(duration<250));
+    if(duration>=250) VERIFY(state.fault==Fault::Stall && state.faultServo==14);
+  }
+});
+run("shoulder pairing, drift and settlement are checked on both sides",[]{
+  for(int error : {-36,-35,35,36}) {
+    reset(false); fakebus::devices[13].pos+=error;
+    VERIFY(startupRun());
+    VERIFY(fakebus::shoulderAtCalibration.size()==unsigned(abs(error)>35));
+  }
+  for(int drift : {-81,-80,80,81}) {
+    reset(false); fakebus::driftWhenMoving=14; fakebus::driftAmount=drift;
+    VERIFY(startupRun()==(abs(drift)<=80));
+    if(abs(drift)>80) VERIFY(state.fault==Fault::Hold);
+  }
+  reset(false); fakebus::devices[12].pos=2167; fakebus::devices[13].pos=1927; fakebus::blockedId=13;
+  VERIFY(!startupRun() && state.fault==Fault::Hold && state.faultServo==13);
+  for(const char *phase : {"shoulder home","startup snapshot"}) for(int error : {-81,-80,-36,36,80,81}) {
+    reset(false); fakebus::devices[13].pos+=34;
+    static const char *injectAt; static int residual;
+    injectAt=phase; residual=error;
+    fakebus::onFeedback=[](int id){
+      if(id==13 && !strcmp(state.startupPhase,injectAt)) fakebus::devices[13].pos=2047+residual;
+    };
+    VERIFY(startupRun()==(abs(error)<=80));
+    VERIFY(fakebus::shoulderAtCalibration.empty());
+    if(abs(error)>80) VERIFY(state.fault==Fault::Hold && !strcmp(state.startupPhase,phase));
+  }
+});
+run("alternating shoulder loss has a total deadline and a queued stop prevents enable",[]{
+  reset(false); static unsigned turn; turn=0;
+  fakebus::onFeedback=[](int id){
+    if(strcmp(state.startupPhase,"shoulder hold") || fakebus::operations.empty() ||
+       fakebus::operations.back()!="torque:13:1") return;
+    if(id==12) ++turn;
+    if((turn%2==1 && id==12) || (turn%2==0 && id==13)) ++fakebus::feedbackFailures[id];
+    VERIFY(turn<130);
+  };
+  VERIFY(!startupRun() && state.fault==Fault::Communication && turn>100);
+  reset(false); fakebus::onFeedback=[](int id){
+    if(id==12 && !strcmp(state.startupPhase,"shoulder hold")) Serial.input="{\"T\":0}\n";
+  };
+  VERIFY(!startupRun() && state.fault==Fault::Canceled);
+  for(const auto &op:fakebus::operations) VERIFY(op.find("torque:")==std::string::npos);
+});
+run("fresh startup sweep retries all axes and re-reads both shoulder samples",[]{
+  reset(false); fakebus::onFeedback=[](int id){
+    if(id==12 && !strcmp(state.startupPhase,"shoulder hold")) {
+      fakebus::devices[12].pos=2200; fakebus::devices[13].pos=1894;
+      fakebus::feedbackFailures[12]=3; fakebus::onFeedback=nullptr;
+    }
+  };
+  VERIFY(startupRun() && fakebus::shoulderAtCalibration.empty());
+  VERIFY(fakebus::operations[5]=="position:12:2200" && fakebus::operations[6]=="position:13:1894");
+  reset(false); fakebus::onFeedback=[](int id){
+    if(id==15 && !strcmp(state.startupPhase,"startup snapshot")) {
+      fakebus::feedbackFailures[15]=5; fakebus::onFeedback=nullptr;
+      fakebus::devices[11].pos=2101;
+    }
+  };
+  VERIFY(startupRun() && state.snapshot.servo[0].position==2101);
+  VERIFY(uint32_t(millis()-state.snapshot.servo[0].sampledMs)<=150);
+});
+run("power polling speeds up only while waiting or fully offline, including rollover",[]{
+  reset(false); fakeMs=0xffffff9cU; state.startup=Startup::Running;
+  static int polls; polls=0;
+  fakebus::onPowerTick=[](){ ++polls; };
+  startupService(true); VERIFY(polls==1);
+  fakeMs+=99; startupService(true); VERIFY(polls==1);
+  ++fakeMs; startupService(true); VERIFY(polls==2 && millis()==0);
+  ++fakeMs; startupService(true); VERIFY(polls==2);
+  state.startupPhase="shoulder home";
+  fakeMs+=998; startupService(); VERIFY(polls==2);
+  ++fakeMs; startupService(); VERIFY(polls==3);
+  state.startup=Startup::Ready; state.allOffline=true;
+  fakeMs+=99; startupService(); VERIFY(polls==3);
+  ++fakeMs; startupService(); VERIFY(polls==4);
+  state.allOffline=false;
+  fakeMs+=999; startupService(); VERIFY(polls==4);
+  ++fakeMs; startupService(); VERIFY(polls==5);
+});
+run("first servo check refreshes stale power before selecting the 12 V wait",[]{
+  reset(false); fakebus::online.clear();
+  static uint32_t began; began=millis();
+  fakebus::onPowerTick=[](){
+    const uint32_t elapsed=millis()-began;
+    state.powerOk=true;
+    state.voltage=elapsed<700 || elapsed>=4000 ? 12.0f : 0.0f;
+    if(elapsed>=4000) fakebus::online={11,12,13,14,15};
+  };
+  startupService(); VERIFY(state.voltage==12.0f);
+  fakeMs+=700;
+  VERIFY(startupRun() && state.startup==Startup::Ready);
+});
+run("power wait rejects glitches and includes settling in the rollover-safe deadline",[]{
+  static uint32_t start, rise;
+  for(uint32_t ms : {5000U,14500U,14501U,15001U}) {
+    reset(false); fakeMs=0xfffffe00U; start=millis(); rise=ms;
+    state.powerOk=true; state.voltage=0; fakebus::online.clear();
+    fakebus::onPowerTick=[](){
+      if(strcmp(state.startupPhase,"wait 12v")) return;
+      const uint32_t elapsed=millis()-start;
+      state.powerOk=!(elapsed>=100 && elapsed<150);
+      state.voltage=(elapsed>=rise || (elapsed>=200 && elapsed<380))?6.0f:5.99f;
+      if(elapsed>=rise) fakebus::online={11,12,13,14,15};
+      if(elapsed==600) Serial.input="{\"T\":104}\n{\"T\":105}\n{\"T\":606}\n";
+    };
+    VERIFY(startupRun()==(rise<=14500));
+    if(rise>14500) VERIFY(millis()-start==15000 && state.fault==Fault::Communication);
+    for(auto response : {"\"T\":1041","\"T\":1051","\"T\":606","wait 12v"})
+      VERIFY(Serial.output.find(response)!=std::string::npos);
+  }
+});
+run("power loss triggers at the exact offline threshold across rollover",[]{
+  for(float voltage : {5.99f,6.0f,6.01f}) {
+    reset(); fakeMs=0xffffff80U; state.powerOk=true; state.voltage=voltage; fakebus::online.clear();
+    const unsigned limit=voltage<6.0f?200:1000;
+    for(int i=0;!state.allOffline && i<30;++i) ticks(1);
+    VERIFY(state.allOffline);
+    ticks(limit-1); VERIFY(state.startup==Startup::Ready);
+    ticks(1); VERIFY(state.startup==Startup::Failed && state.fault==Fault::Communication);
+  }
+});
+run("T1051 age starts at completion while motion uses the oldest sample across rollover",[]{
+  for(unsigned age : {149,150,151}) {
+    reset(); fakeMs=0xffffff80U; refresh();
+    fakeMs+=5; state.snapshot.endedMs=millis(); fakeMs+=age;
+    VERIFY(command(R"({"T":105})")==Error::Ok);
+    StaticJsonDocument<512> status; VERIFY(!deserializeJson(status,reply));
+    VERIFY(status["age"]==age && status["v"]==(age<=150?1:0));
+    VERIFY(command(R"({"T":0})")==Error::StaleState && fakebus::syncCount==0);
+  }
+});
+run("freshness, follower overshoot and T223 endpoint recording",[]{
+  for(unsigned age : {149,150,151}) {
+    reset(); fakeMs=0xffffff80U; refresh(); fakeMs+=age;
+    VERIFY(command(R"({"T":0})")== (age<=150?Error::Ok:Error::StaleState));
+    VERIFY(fakebus::syncCount==(age<=150?1:0));
+  }
+  for(int id : {13,15}) for(int extra : {30,31}) {
+    reset();
+    if(id==13) fakebus::devices[12].pos=1023;
+    const int high=mapping::rawMax(id-11);
+    fakebus::devices[id].pos=high+extra; refresh();
+    VERIFY(command(R"({"T":0})")==Error::Ok && fakebus::syncCount==(extra==30?1:0));
+    VERIFY(state.target[id-11]==(extra==30?high:high+extra));
+  }
+  reset(); fakebus::devices[13].pos+=81; refresh();
+  VERIFY(command(R"({"T":0})")==Error::Ok && fakebus::syncCount==0 && state.target[2]==2128);
+  reset(); VERIFY(command(R"({"T":220,"name":"edge","intro":"test"})")==Error::Ok); flushEdit();
+  fakebus::devices[15].pos=3230; refresh();
+  VERIFY(command(R"({"T":223,"name":"edge","spd":600})")==Error::Ok); flushEdit();
+  fakebus::devices[15].pos=3231; refresh();
+  VERIFY(command(R"({"T":223,"name":"edge","spd":600})")==Error::StaleState);
+  fakebus::devices[15].pos=2047; refresh();
+  VERIFY(startTask("edge",1)==Error::Ok); waitTask(); VERIFY(state.target[4]==3200);
+});
+run("T243 and T600 bypass a completely full serial queue",[]{
+  for(int t : {243,600}) {
+    reset(); Serial.writeCapacity=0;
+    const std::string filler(470,'x');
+    while(serialEnqueue(filler.c_str())) {}
+    while(serialEnqueue("x")) {}
+    Serial.input="{\"T\":"+std::to_string(t)+"}\n"; serialTick();
+    VERIFY(state.stopped && state.restartPending==(t==600));
+    VERIFY(state.droppedEvents>0);
+    Serial.writeCapacity=4096; for(int i=0;i<5;++i) serialFlushTick();
+  }
 });
 std::cout<<"PASS "<<cases<<" scenarios, "<<assertions<<" assertions. Hardware timing/electrical behavior not simulated.\n";
 }

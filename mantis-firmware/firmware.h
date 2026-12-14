@@ -12,6 +12,8 @@ constexpr const char *FirmwareVersion = "1.2.0";
 constexpr const char *ProtocolVersion = "json-v1";
 constexpr const char *BuildId = __DATE__ " " __TIME__;
 constexpr uint32_t FeedbackPeriodMs = 20, DiagnosticPeriodMs = 1000, JogTimeoutMs = 250;
+constexpr uint32_t MaxFeedbackAgeMs = 150;
+constexpr int ShoulderHoldError = 80;
 constexpr size_t ResponseSize = 4096;
 // T1051 含 CRLF 的线上硬上限；不含 T102/T105 下行、USB 和处理延迟。
 constexpr size_t FastStatusFrameSize = 128;
@@ -46,6 +48,8 @@ struct Runtime {
   const char *startupPhase = "power";
   bool stopped = false, webControl = false, fsReady = false, restartPending = false;
   bool targetsReady = false, powerOk = false, allOffline = false;
+  bool powerPolled = false;
+  uint32_t lastPowerPollMs = 0;
   uint8_t logLevel = 0;
   float voltage = 0, currentMa = 0;
   uint32_t powerMs = 0, lastTargetMs = 0, maxLoopUs = 0, droppedEvents = 0, allOfflineSince = 0;
@@ -85,13 +89,12 @@ Error busStartupPresetFollower();
 Error busStartupCenterShoulders();
 Error busHoldCurrent();
 Error busTorque(uint8_t id, bool enabled);
-Error busTorqueLimit(uint8_t id, unsigned limit);
+Error busTorqueLimit(uint8_t id, unsigned limit, bool verifyCached = false);
 Error busPid(uint8_t id, unsigned p, unsigned i, int d = -1);
 unsigned defaultServoP(uint8_t id);
 Error busMiddle(uint8_t id);
-Error busChangeId(uint8_t oldId, uint8_t newId);
+Error busMaintenance(uint8_t id, uint8_t newId);
 Error busInspect(uint8_t id, JsonObject out);
-bool busPing(uint8_t id);
 int busReadTorque(uint8_t id);
 
 Error admitMotion(Source source);
@@ -103,18 +106,18 @@ Error jog(unsigned joint, unsigned direction, unsigned speed, Source source);
 void motionTick();
 void stopJog();
 Error stopMotion();
-bool actualJoints(double q[4], uint32_t maxAgeMs = 150);
+bool actualJoints(double q[4], uint32_t maxAgeMs = MaxFeedbackAgeMs);
 bool actualTarget(double q[4]);
 bool clampMeasuredRaw(int16_t raw[5]);
 void resetGrip(int raw);
-void seedTargets();
+void seedTargets(bool preserveHomedGoals = false);
 
 bool loadProfile();
 Error storeProfile(const mapping::GripperProfile &next);
 Error resetConfiguration(bool factory);
 bool startupRun();
 void latchStartupFailure(uint8_t id, Fault reason);
-void startupService();
+void startupService(bool waitingForPower = false);
 
 Error processFrame(const char *frame, Source source, char *response, size_t capacity, bool &quiet);
 Error processTaskFrame(const char *frame, Source source);
@@ -151,7 +154,7 @@ bool webRunning();
 void networkAddress(char *out, size_t size);
 void displayInit();
 void displayTick();
-void powerTick();
+void samplePower();
 void firmwareSetup();
 void firmwareLoop();
 }

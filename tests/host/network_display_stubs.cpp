@@ -3,5 +3,5 @@
 namespace mantis {
 void displayInit(){}
 void displayTick(){}
-void powerTick(){ if(fakebus::onPowerTick) fakebus::onPowerTick(); }
+void samplePower(){ if(fakebus::onPowerTick) fakebus::onPowerTick(); }
 }

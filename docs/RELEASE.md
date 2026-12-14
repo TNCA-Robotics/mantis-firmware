@@ -1,6 +1,6 @@
 # 固件发布流程
 
-发布版本通过 Git tag 标记，当前版本为 `v1.1.0`。维护人员使用已经配置好的 Arduino IDE 导出二进制，再用 Python 标准库打包。用户下载 `.tar.gz` 发布包，在 Linux 上使用包内脚本离线刷写。
+发布版本通过 Git tag 标记，当前版本为 `v1.2.0`。维护人员使用已经配置好的 Arduino IDE 导出二进制，再用 Python 标准库打包。用户下载 `.tar.gz` 发布包，在 Linux 上使用包内脚本离线刷写。
 
 ## 1. 获取发布版本
 
@@ -8,7 +8,7 @@
 
 ```bash
 git fetch origin --tags
-git switch --detach v1.1.0
+git switch --detach v1.2.0
 ```
 
 后续发布新版本时，更新 `mantis-firmware/firmware.h` 中的 `FirmwareVersion` 及文档示例，提交后创建对应的附注 tag。打包工具检查当前提交与 `v<固件版本>` 标签一致；导出的二进制必须来自该标签对应的代码，并在发布前完成实机验收。
@@ -46,7 +46,7 @@ Linux 下可对同样的导出文件执行：
 python3 tools/package-release.py --build-dir ./mantis-firmware/build/esp32.esp32.esp32
 ```
 
-`--build-dir` 必须指向直接包含 `.bin` 文件的目录。可使用 `--output-dir <目录>` 指定产物位置，默认生成 `dist/mantis-firmware-v1.1.0-linux.tar.gz`。同名发布包已存在时会停止，避免覆盖已经生成的正式发行包；需要重新打包时请使用新的输出目录。
+`--build-dir` 必须指向直接包含 `.bin` 文件的目录。可使用 `--output-dir <目录>` 指定产物位置，默认生成 `dist/mantis-firmware-v1.2.0-linux.tar.gz`。同名发布包已存在时会停止，避免覆盖已经生成的正式发行包；需要重新打包时请使用新的输出目录。
 
 首次打包需要联网，从固定下载地址获取 esptool 4.8.1、pyserial 3.5、intelhex 2.3.0 的源码包，并核对代码中固定的 SHA256。依赖缓存在 `dist/dependencies/`；维护人员可使用 `--dependency-cache <目录>` 指定其他缓存位置。缓存齐全后加 `--offline` 即可离线打包，例如：
 
@@ -65,7 +65,7 @@ py -3 tools/package-release.py --build-dir "<导出目录>" --boot-app0 "<Core 3
 发布包包含以下文件：
 
 ```text
-mantis-firmware-v1.1.0-linux/
+mantis-firmware-v1.2.0-linux/
 ├── 使用说明.md
 ├── USER_GUIDE.md
 ├── LICENSE
@@ -89,7 +89,7 @@ mantis-firmware-v1.1.0-linux/
 
 先在测试机械臂上按包内 `使用说明.md`（英文版 `USER_GUIDE.md`）完成刷写和验收，核对版本、夹爪型号、启动状态和舵机在线状态。正常升级只更新应用，应核对已有配置和任务是否保留；完整安装（`--mode install`）会写入引导、分区表、启动数据和应用，原分区布局不同时旧配置和任务可能丢失。交互向导会在用户确认空间并开启供电后通过串口自动复位启动；非交互命令行默认刷写校验完成后自动复位（`--no-reset` 可保持下载模式）。
 
-在代码托管平台的 Release 页面新建发行版，选择 `v1.1.0`，填写适用设备、更新内容和已完成的验证，上传 `mantis-firmware-v1.1.0-linux.tar.gz`。尚未完成实机验收时可保存草稿或明确标记为预发布。用户下载此附件并按包内说明操作。
+在代码托管平台的 Release 页面新建发行版，选择 `v1.2.0`，填写适用设备、更新内容和已完成的验证，上传 `mantis-firmware-v1.2.0-linux.tar.gz`。尚未完成实机验收时可保存草稿或明确标记为预发布。用户下载此附件并按包内说明操作。
 
 当前项目使用 `AGPL-3.0-or-later`，分发时应按适用许可证提供对应源码获取方式及第三方声明。
 
