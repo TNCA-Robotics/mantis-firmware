@@ -42,7 +42,7 @@ void event(const char *kind, Error result, unsigned detail) {
   char buffer[384]; serializeJson(doc, buffer, sizeof(buffer));
   if (!serialEnqueue(buffer)) ++state.droppedEvents;
 }
-void startupService() { serialFlushTick(); serialTick(); displayTick(); }
+void startupService() { serialFlushTick(); serialTick(); powerTick(); displayTick(); }
 void firmwareSetup() {
   // First executable action: all six retired driver outputs LOW, no PWM attachment.
   const uint8_t pins[] = {25, 17, 21, 22, 23, 26};

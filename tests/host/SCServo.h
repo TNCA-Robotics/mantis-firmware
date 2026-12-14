@@ -18,8 +18,11 @@ inline int shoulderMoveFrom=2047, shoulderMoveTo=2047;
 inline bool shoulderMoving=false;
 inline std::vector<int> shoulderAtCalibration;
 inline void (*onFeedback)(int)=nullptr;
-inline int blockedId=0, currentWhenBlocked=0, driftWhenMoving=0, failWhenMoving=0, syncCount=0, reads=0, modeReads=0;
-inline void reset() { devices={}; feedbackFailures={}; positionAckFailures={}; calibrationAckLost=false; shoulderSag=calibrationOffset=0; shoulderMoveMs=shoulderMoveBegan=0; shoulderMoving=false; shoulderAtCalibration.clear(); onFeedback=nullptr; online={11,12,13,14,15}; operations.clear(); blockedId=currentWhenBlocked=driftWhenMoving=failWhenMoving=syncCount=reads=modeReads=0; }
+inline void (*onPowerTick)()=nullptr;
+inline int blockedId=0, currentWhenBlocked=0, driftWhenMoving=0, driftAmount=85, failWhenMoving=0, syncCount=0, reads=0, modeReads=0, eepromUnlocks=0;
+inline int maxEepromTimeout=0;
+inline bool pidReadFail=false;
+inline void reset() { devices={}; for(int id=11;id<=14;++id) devices[id].p=32; devices[15].p=16; feedbackFailures={}; positionAckFailures={}; calibrationAckLost=false; shoulderSag=calibrationOffset=0; shoulderMoveMs=shoulderMoveBegan=0; shoulderMoving=false; shoulderAtCalibration.clear(); onFeedback=nullptr; onPowerTick=nullptr; online={11,12,13,14,15}; operations.clear(); blockedId=currentWhenBlocked=driftWhenMoving=failWhenMoving=syncCount=reads=modeReads=eepromUnlocks=maxEepromTimeout=0; driftAmount=85; pidReadFail=false; }
 inline void op(const char *name,int id,int value) { if(operations.empty())operationMs.clear(); operationMs.push_back(millis()); operations.push_back(std::string(name)+":"+std::to_string(id)+":"+std::to_string(value)); }
 inline void advanceShoulder() {
   if(!shoulderMoving) return;
@@ -44,13 +47,13 @@ public:
   int ReadTemper(int) { return fakebus::devices[selected].temp; }
   int ReadMode(int id) { ++fakebus::modeReads; if(id<0) std::abort(); return fakebus::online.count(id)?fakebus::devices[id].mode:-1; }
   int Ping(int id) { return fakebus::online.count(id)?id:-1; }
-  int readByte(int id,int reg) { if(!fakebus::online.count(id)) return -1; auto &s=fakebus::devices[id]; return reg==40?s.torque:reg==21?s.p:reg==23?s.i:reg==22?s.d:0; }
+  int readByte(int id,int reg) { if(!fakebus::online.count(id)) return -1; if(fakebus::pidReadFail && (reg==21||reg==22||reg==23)) return -1; auto &s=fakebus::devices[id]; return reg==40?s.torque:reg==21?s.p:reg==23?s.i:reg==22?s.d:0; }
   int writeByte(int id,int reg,int value) { if(!fakebus::online.count(id)) return -1; auto &s=fakebus::devices[id]; if(reg==5){fakebus::devices[value]=s;fakebus::online.erase(id);fakebus::online.insert(value);}else if(reg==21)s.p=value;else if(reg==23)s.i=value;else if(reg==22)s.d=value; return 1; }
   int writeWord(int id,int,int value) { if(!fakebus::online.count(id))return -1; fakebus::devices[id].limit=value;fakebus::op("limit",id,value);return 1; }
   int EnableTorque(int id,int value) { if(!fakebus::online.count(id))return -1;fakebus::devices[id].torque=value;fakebus::op("torque",id,value);return 1; }
-  int unLockEprom(int id) { return fakebus::online.count(id)?1:-1; }
+  int unLockEprom(int id) { if(!fakebus::online.count(id)) return -1; ++fakebus::eepromUnlocks; fakebus::maxEepromTimeout=max(fakebus::maxEepromTimeout,IOTimeOut); return 1; }
   int LockEprom(int id) { return fakebus::online.count(id)?1:-1; }
-  int CalibrationOfs(int id) { if(!fakebus::online.count(id))return -1; fakebus::shoulderAtCalibration.push_back(fakebus::devices[12].pos);fakebus::devices[id].goal=2048;fakebus::devices[id].pos=2048+fakebus::calibrationOffset;fakebus::op("center",id,2048);return fakebus::calibrationAckLost?-1:1; }
+  int CalibrationOfs(int id) { if(!fakebus::online.count(id))return -1; fakebus::maxEepromTimeout=max(fakebus::maxEepromTimeout,IOTimeOut); fakebus::shoulderAtCalibration.push_back(fakebus::devices[12].pos);fakebus::devices[id].goal=2048;fakebus::devices[id].pos=2048+fakebus::calibrationOffset;fakebus::op("center",id,2048);return fakebus::calibrationAckLost?-1:1; }
   int WritePosEx(int id,int pos,int,int) {
     if(!fakebus::online.count(id))return -1;
     fakebus::advanceShoulder(); fakebus::devices[id].goal=pos;
@@ -67,7 +70,7 @@ public:
       // Passive follower turns in the opposite direction on the same joint.
       fakebus::devices[13].pos-=fakebus::devices[id].pos-previous;
     }
-    if(fakebus::driftWhenMoving==id)fakebus::devices[12].pos+=41;
+    if(fakebus::driftWhenMoving==id)fakebus::devices[12].pos+=fakebus::driftAmount;
     if(fakebus::failWhenMoving==id)fakebus::online.erase(id);
     if(fakebus::positionAckFailures[id]) { --fakebus::positionAckFailures[id]; return -1; }
     return 1;

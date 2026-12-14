@@ -1,14 +1,24 @@
 """Text-only offline upgrade wizard. Hardware operations are kept in Host."""
 
+import errno
 import glob
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
+import struct
 import subprocess
 import sys
 import time
+
+try:
+    import fcntl
+    import termios
+except ImportError:
+    fcntl = None
+    termios = None
 
 
 PROFILES = ("GRIPPER_A_V1", "LEGACY_GRIPPER_V1")
@@ -117,20 +127,63 @@ class Host:
         return result
 
     def query(self, port, command, timeout=2.0):
-        serial = self.serial_module()
-        # Deassert DTR/RTS before open to query a running board cleanly.
+        # 在单次 TIOCMBIC 中原子清除 DTR|RTS 并关闭 HUPCL，避免 pyserial 分步拉低触发 ESP32 硬件复位。
         with self.backend.locked_device(port):
-            connection = serial.Serial(port=None, baudrate=115200, timeout=0.1, write_timeout=1, exclusive=True)
-            connection.dtr = False
-            connection.rts = False
-            connection.port = port
+            fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK | os.O_CLOEXEC)
             try:
-                connection.open()
-                connection.reset_input_buffer()
-                connection.write((json.dumps(command) + "\n").encode("ascii"))
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                attrs = termios.tcgetattr(fd)
+                attrs[0] &= ~(
+                    termios.IGNBRK | termios.BRKINT | termios.PARMRK | termios.ISTRIP
+                    | termios.INLCR | termios.IGNCR | termios.ICRNL | termios.IXON
+                )
+                attrs[1] &= ~termios.OPOST
+                attrs[2] &= ~(termios.CSIZE | termios.PARENB | termios.CSTOPB | termios.HUPCL)
+                if hasattr(termios, "CRTSCTS"):
+                    attrs[2] &= ~termios.CRTSCTS
+                attrs[2] |= termios.CS8 | termios.CLOCAL | termios.CREAD
+                attrs[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON | termios.ISIG | termios.IEXTEN)
+                attrs[4] = termios.B115200
+                attrs[5] = termios.B115200
+                attrs[6][termios.VMIN] = 0
+                attrs[6][termios.VTIME] = 0
+                termios.tcsetattr(fd, termios.TCSANOW, attrs)
+                bits = struct.pack("i", termios.TIOCM_DTR | termios.TIOCM_RTS)
+                for req, arg in ((termios.TIOCMBIC, bits), (termios.TIOCEXCL, None)):
+                    try:
+                        fcntl.ioctl(fd, req) if arg is None else fcntl.ioctl(fd, req, arg)
+                    except OSError as error:
+                        if error.errno not in (errno.ENOTTY, errno.EINVAL):
+                            raise
+                termios.tcflush(fd, termios.TCIFLUSH)
+                payload = (json.dumps(command) + "\n").encode("ascii")
+                write_deadline = time.monotonic() + max(1.0, timeout)
+                sent = 0
+                while sent < len(payload):
+                    remaining = write_deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    if not select.select([], [fd], [], min(0.1, remaining))[1]:
+                        continue
+                    try:
+                        written = os.write(fd, payload[sent:])
+                    except BlockingIOError:
+                        continue
+                    if written <= 0:
+                        return None
+                    sent += written
                 deadline, pending = time.monotonic() + timeout, b""
                 while time.monotonic() < deadline:
-                    pending += connection.read(min(connection.in_waiting or 1, 4096))
+                    remaining = max(0.0, deadline - time.monotonic())
+                    if not select.select([fd], [], [], min(0.1, remaining))[0]:
+                        continue
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        continue
+                    pending += chunk
                     while b"\n" in pending:
                         line, pending = pending.split(b"\n", 1)
                         try:
@@ -151,7 +204,11 @@ class Host:
                         pending = b""
                 return None
             finally:
-                connection.close()
+                try:
+                    fcntl.ioctl(fd, termios.TIOCNXCL)
+                except OSError:
+                    pass
+                os.close(fd)
 
     def hard_reset(self, port):
         serial = self.serial_module()

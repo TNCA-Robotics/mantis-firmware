@@ -5,14 +5,20 @@ namespace mantis {
 static SMS_STS servo;
 static bool initialized = false;
 static int torqueLimit[5] = {-1, -1, -1, -1, -1};
-static bool ack(int result) { return result == 1 && servo.Error == 0; }
+constexpr decltype(servo.IOTimeOut) BusTimeoutMs = 5, EepromTimeoutMs = 40;
+struct EepromTimeoutGuard {
+  decltype(servo.IOTimeOut) previous;
+  EepromTimeoutGuard() : previous(servo.IOTimeOut) { servo.IOTimeOut = EepromTimeoutMs; }
+  ~EepromTimeoutGuard() { servo.IOTimeOut = previous; }
+};
+static bool ack(int result) { return result == 1; }
 static bool known(uint8_t id) { return id >= mapping::ServoIds[0] && id <= mapping::ServoIds[4]; }
 
 void busInit() {
   // Same UART, pins, framing and library as the physical baseline.
   Serial1.begin(1000000, SERIAL_8N1, 18, 19);
   servo.pSerial = &Serial1;
-  servo.IOTimeOut = 5; // Bound offline polling; qualify this change on the physical bus.
+  servo.IOTimeOut = BusTimeoutMs; // Bound offline polling; EEPROM writes temporarily extend this.
   for (int &limit : torqueLimit) limit = -1;
   initialized = true;
 }
@@ -20,7 +26,7 @@ bool busRead(unsigned i, bool diagnostics) {
   if (i >= 5) return false;
   ServoState &s = state.live[i];
   const uint8_t id = mapping::ServoIds[i];
-  if (servo.FeedBack(id) == -1) { s.online = false; return false; }
+  if (servo.FeedBack(id) == -1) { s.online = false; torqueLimit[i] = -1; return false; }
   s.online = true;
   s.position = servo.ReadPos(-1);
   s.speed = servo.ReadSpeed(-1);
@@ -53,9 +59,25 @@ void busTick() {
   if (diagnostic) diagnosticAttempt[index] = millis();
   busRead(index, diagnostic);
   if (++index == 5) {
-    for (unsigned i = 0; i < 5; ++i) state.snapshot.servo[i] = state.live[i];
-    state.snapshot.startedMs = started; state.snapshot.endedMs = millis();
+    unsigned onlineCount = 0;
+    for (unsigned i = 0; i < 5; ++i) {
+      state.snapshot.servo[i] = state.live[i];
+      if (state.live[i].online) ++onlineCount;
+    }
+    const uint32_t now = millis();
+    state.snapshot.startedMs = started; state.snapshot.endedMs = now;
     ++state.snapshot.number; sampling = false;
+    if (state.startup == Startup::Ready && onlineCount == 0) {
+      if (!state.allOffline) { state.allOffline = true; state.allOfflineSince = now; }
+      const uint32_t lostMs = uint32_t(now - state.allOfflineSince);
+      const bool confirmedLowPower = state.powerOk && state.voltage < 6.0f && lostMs >= 200;
+      if (confirmedLowPower || lostMs >= 1000) {
+        state.startupPhase = "power lost";
+        latchStartupFailure(0, Fault::Communication);
+      }
+    } else {
+      state.allOffline = false; state.allOfflineSince = 0;
+    }
   }
 }
 Error busSync(const int16_t raw[5], const uint16_t speed[5], const uint8_t acc[5]) {
@@ -87,7 +109,22 @@ Error busStartupHoldShoulder() {
   return ack(servo.WritePosEx(mapping::ServoIds[1], shoulder.position,
                              mapping::InitSpeed, mapping::InitAcceleration)) ? Error::Ok : Error::Communication;
 }
+Error busStartupHoldShoulders() {
+  if (state.startup != Startup::Running) return Error::NotReady;
+  const ServoState &active = state.live[1], &follower = state.live[2];
+  if (!active.online || !follower.online) return Error::Communication;
+  if (active.position < 0 || active.position > 4095 || follower.position < 0 || follower.position > 4095)
+    return Error::Range;
+  const bool ok12 = ack(servo.WritePosEx(12, active.position, mapping::InitSpeed, mapping::InitAcceleration));
+  const bool ok13 = ack(servo.WritePosEx(13, follower.position, mapping::InitSpeed, mapping::InitAcceleration));
+  return ok12 && ok13 ? Error::Ok : Error::Communication;
+}
+bool busPing(uint8_t id) { return id > 0 && id <= 253 && servo.Ping(id) == id; }
 int busReadTorque(uint8_t id) { return servo.readByte(id, SMS_STS_TORQUE_ENABLE); }
+Error busStartupPresetFollower() {
+  if (state.startup != Startup::Running) return Error::NotReady;
+  return ack(servo.WritePosEx(13, mapping::Middle, mapping::InitSpeed, mapping::InitAcceleration)) ? Error::Ok : Error::Communication;
+}
 Error busStartupCenterShoulders() {
   if (state.startup != Startup::Running) return Error::NotReady;
   // Write both even if one acknowledgement is lost, so retries do not prolong
@@ -124,8 +161,12 @@ Error busTorque(uint8_t id, bool enabled) {
   }
   if (!known(id)) return Error::Range;
   const bool ok = ack(servo.EnableTorque(id, enabled));
-  state.live[id - 11].diagnosticsOk = false;
-  if (ok) state.live[id - 11].torque = enabled ? 1 : 0;
+  if (ok) {
+    state.live[id - 11].torque = enabled ? 1 : 0;
+    if (state.live[id - 11].diagnosticsOk) state.live[id - 11].diagnosticsMs = millis();
+  } else {
+    state.live[id - 11].diagnosticsOk = false;
+  }
   return ok ? Error::Ok : Error::Communication;
 }
 Error busTorqueLimit(uint8_t id, unsigned limit) {
@@ -142,9 +183,13 @@ Error busTorqueLimit(uint8_t id, unsigned limit) {
 }
 Error busPid(uint8_t id, unsigned p, unsigned i, int d) {
   if (!known(id) || p > 254 || i > 254 || d < -1 || d > 254) return Error::Range;
-  // Low-frequency only; read first to avoid rewriting identical EEPROM values at every boot.
-  if (servo.readByte(id, 21) == int(p) && servo.readByte(id, 23) == int(i) &&
-      (d < 0 || servo.readByte(id, 22) == d)) return Error::Ok;
+  // Low-frequency only; confirm current registers first to avoid blind or redundant EEPROM writes.
+  const int curP = servo.readByte(id, 21);
+  const int curI = servo.readByte(id, 23);
+  const int curD = d >= 0 ? servo.readByte(id, 22) : d;
+  if (curP < 0 || curI < 0 || (d >= 0 && curD < 0)) return Error::Communication;
+  if (curP == int(p) && curI == int(i) && (d < 0 || curD == d)) return Error::Ok;
+  EepromTimeoutGuard guard;
   if (!ack(servo.unLockEprom(id))) return Error::Communication;
   bool ok = ack(servo.writeByte(id, 21, p));
   ok = ack(servo.writeByte(id, 23, i)) && ok;
@@ -155,6 +200,7 @@ Error busPid(uint8_t id, unsigned p, unsigned i, int d) {
 Error busMiddle(uint8_t id) {
   if (!known(id)) return Error::Range;
   if (state.startup != Startup::Running) latchStartupFailure(id, Fault::Maintenance);
+  EepromTimeoutGuard guard;
   return ack(servo.CalibrationOfs(id)) ? Error::Ok : Error::Communication;
 }
 Error busChangeId(uint8_t oldId, uint8_t newId) {
@@ -162,6 +208,7 @@ Error busChangeId(uint8_t oldId, uint8_t newId) {
   if (servo.Ping(oldId) != oldId) return Error::Communication;
   if (servo.Ping(newId) == newId) return Error::Exists;
   if (!ack(servo.EnableTorque(oldId, 0))) return Error::Communication;
+  EepromTimeoutGuard guard;
   if (!ack(servo.unLockEprom(oldId))) return Error::Communication;
   // A lost response after an EEPROM write must not leave normal motion enabled with an uncertain ID.
   latchStartupFailure(oldId, Fault::Maintenance);
@@ -179,6 +226,7 @@ Error busInspect(uint8_t id, JsonObject out) {
   out["load"] = servo.ReadLoad(-1); out["current_raw"] = servo.ReadCurrent(-1);
   out["voltage_raw"] = servo.ReadVoltage(-1); out["temperature_c"] = servo.ReadTemper(-1);
   out["mode"] = servo.ReadMode(id); out["torque"] = busReadTorque(id);
+  out["p"] = servo.readByte(id, 21); out["i"] = servo.readByte(id, 23); out["d"] = servo.readByte(id, 22);
   return Error::Ok;
 }
 }

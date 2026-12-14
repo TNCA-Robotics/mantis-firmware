@@ -269,36 +269,73 @@ class HostTests(unittest.TestCase):
              patch.object(Path, "glob", return_value=[]):
             self.assertEqual(host.controllers(), (["tnca-mantis.target"], []))
 
-    def test_query_sets_lines_before_open_and_filters_noise(self):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Requires Linux termios/ioctl")
+    def test_query_clears_dtr_rts_atomically_disables_hupcl_and_filters_noise(self):
+        import struct
+        import termios
+
         backend = Mock()
         backend.locked_device.return_value = nullcontext()
         host = wizard.Host(Path("/release"), backend)
-        connection = Mock()
-        connection.in_waiting = 4096
-        connection.read.return_value = b'boot log\n{"T":606}\n{"T":1051,"on":31}\n' + json.dumps(INFO).encode() + b'\n'
-        serial = Mock()
-        serial.Serial.return_value = connection
+        ioctls = []
+        setattrs = []
+        written = []
+        response_bytes = b'boot log\n{"T":606}\n{"T":1051,"on":31}\n' + json.dumps(INFO).encode() + b"\n"
+        reads = iter([response_bytes, b""])
 
-        def opened():
-            self.assertIs(connection.dtr, False)
-            self.assertIs(connection.rts, False)
-            self.assertEqual(connection.port, PORT)
+        def fake_tcgetattr(fd):
+            return [termios.ICRNL, termios.OPOST, termios.CS8 | termios.HUPCL, termios.ECHO,
+                    termios.B9600, termios.B9600, [0] * 32]
 
-        connection.open.side_effect = opened
-        with patch.object(host, "serial_module", return_value=serial):
+        def fake_tcsetattr(fd, when, attrs):
+            setattrs.append((fd, when, attrs[2]))
+
+        def fake_ioctl(fd, req, arg=None):
+            ioctls.append((fd, req, arg))
+            return 0
+
+        def fake_write(fd, data):
+            written.append(data)
+            return len(data)
+
+        with patch.object(wizard.os, "open", return_value=77), \
+             patch.object(wizard.os, "close") as close_fd, \
+             patch.object(wizard.fcntl, "flock"), \
+             patch.object(wizard.termios, "tcgetattr", side_effect=fake_tcgetattr), \
+             patch.object(wizard.termios, "tcsetattr", side_effect=fake_tcsetattr), \
+             patch.object(wizard.termios, "tcflush"), \
+             patch.object(wizard.fcntl, "ioctl", side_effect=fake_ioctl), \
+             patch.object(wizard.select, "select", side_effect=lambda r, w, x, t: (r, w, [])), \
+             patch.object(wizard.os, "write", side_effect=fake_write), \
+             patch.object(wizard.os, "read", side_effect=lambda fd, n: next(reads, b"")):
             result = host.query(PORT, {"T": 606})
-        self.assertEqual(result, INFO)
-        connection.write.assert_called_once_with(b'{"T": 606}\n')
-        connection.close.assert_called_once()
 
+        self.assertEqual(result, INFO)
+        self.assertEqual(written, [b'{"T": 606}\n'])
+        self.assertEqual(len(setattrs), 1)
+        self.assertEqual(setattrs[0][2] & termios.HUPCL, 0)
+        tiocmbic = [arg for _, req, arg in ioctls if req == termios.TIOCMBIC]
+        self.assertEqual(tiocmbic, [struct.pack("i", termios.TIOCM_DTR | termios.TIOCM_RTS)])
+        close_fd.assert_called_once_with(77)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Requires Linux termios/ioctl")
     def test_query_timeout_closes_serial_port(self):
+        import termios
+
         backend = Mock()
         backend.locked_device.return_value = nullcontext()
         host = wizard.Host(Path("/release"), backend)
-        serial = Mock()
-        with patch.object(host, "serial_module", return_value=serial):
+        with patch.object(wizard.os, "open", return_value=88), \
+             patch.object(wizard.os, "close") as close_fd, \
+             patch.object(wizard.fcntl, "flock"), \
+             patch.object(wizard.termios, "tcgetattr", return_value=[0, 0, termios.CS8, 0, 0, 0, [0] * 32]), \
+             patch.object(wizard.termios, "tcsetattr"), \
+             patch.object(wizard.termios, "tcflush"), \
+             patch.object(wizard.fcntl, "ioctl", return_value=0), \
+             patch.object(wizard.select, "select", side_effect=lambda r, w, x, t: ([], w, [])), \
+             patch.object(wizard.os, "write", side_effect=lambda fd, data: len(data)):
             self.assertIsNone(host.query(PORT, {"T": 606}, timeout=0))
-        serial.Serial.return_value.close.assert_called_once()
+        close_fd.assert_called_once_with(88)
 
     def test_hard_reset_pulses_rts_with_dtr_deasserted(self):
         backend = Mock()
@@ -351,15 +388,15 @@ class HostTests(unittest.TestCase):
             ("close",),
         ])
 
-    @unittest.skipUnless(sys.platform.startswith("linux") and os.environ.get("MANTIS_TEST_RELEASE"), "Requires a bundled Linux runtime")
-    def test_real_pyserial_exchange_over_linux_pty(self):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Requires Linux PTY")
+    def test_real_serial_exchange_over_linux_pty(self):
         import pty
         import select
         import threading
 
         backend = Mock()
         backend.locked_device.side_effect = lambda port: nullcontext()
-        host = wizard.Host(Path(os.environ["MANTIS_TEST_RELEASE"]), backend)
+        host = wizard.Host(Path("/release"), backend)
         for command, response in [({"T": 606}, INFO), ({"T": 105}, STATUS),
                                   ({"T": 607, "gripper_profile": "LEGACY_GRIPPER_V1"},
                                    {"T": 607, "ok": True, "stored_gripper_profile": "LEGACY_GRIPPER_V1", "restart_required": True})]:

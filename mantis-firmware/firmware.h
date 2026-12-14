@@ -8,7 +8,7 @@
 #endif
 
 namespace mantis {
-constexpr const char *FirmwareVersion = "1.1.0";
+constexpr const char *FirmwareVersion = "1.2.0";
 constexpr const char *ProtocolVersion = "json-v1";
 constexpr const char *BuildId = __DATE__ " " __TIME__;
 constexpr uint32_t FeedbackPeriodMs = 20, DiagnosticPeriodMs = 1000, JogTimeoutMs = 250;
@@ -45,10 +45,10 @@ struct Runtime {
   uint8_t faultServo = 0;
   const char *startupPhase = "power";
   bool stopped = false, webControl = false, fsReady = false, restartPending = false;
-  bool targetsReady = false, powerOk = false;
+  bool targetsReady = false, powerOk = false, allOffline = false;
   uint8_t logLevel = 0;
   float voltage = 0, currentMa = 0;
-  uint32_t powerMs = 0, lastTargetMs = 0, maxLoopUs = 0, droppedEvents = 0;
+  uint32_t powerMs = 0, lastTargetMs = 0, maxLoopUs = 0, droppedEvents = 0, allOfflineSince = 0;
   int16_t target[5] = {};
   uint16_t speed[5] = {};
   uint8_t acceleration[5] = {};
@@ -80,14 +80,18 @@ void busTick();
 Error busSync(const int16_t raw[5], const uint16_t speed[5], const uint8_t acc[5]);
 Error busStartupPosition(uint8_t id, int raw);
 Error busStartupHoldShoulder();
+Error busStartupHoldShoulders();
+Error busStartupPresetFollower();
 Error busStartupCenterShoulders();
 Error busHoldCurrent();
 Error busTorque(uint8_t id, bool enabled);
 Error busTorqueLimit(uint8_t id, unsigned limit);
 Error busPid(uint8_t id, unsigned p, unsigned i, int d = -1);
+unsigned defaultServoP(uint8_t id);
 Error busMiddle(uint8_t id);
 Error busChangeId(uint8_t oldId, uint8_t newId);
 Error busInspect(uint8_t id, JsonObject out);
+bool busPing(uint8_t id);
 int busReadTorque(uint8_t id);
 
 Error admitMotion(Source source);
@@ -99,8 +103,9 @@ Error jog(unsigned joint, unsigned direction, unsigned speed, Source source);
 void motionTick();
 void stopJog();
 Error stopMotion();
-bool actualJoints(double q[4], uint32_t maxAgeMs = 100);
+bool actualJoints(double q[4], uint32_t maxAgeMs = 150);
 bool actualTarget(double q[4]);
+bool clampMeasuredRaw(int16_t raw[5]);
 void resetGrip(int raw);
 void seedTargets();
 

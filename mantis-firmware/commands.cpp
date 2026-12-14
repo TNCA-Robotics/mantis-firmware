@@ -60,10 +60,14 @@ void fillDetailedStatus(JsonDocument &out) {
     else { joints.add(nullptr); out[keys[i]] = nullptr; }
   }
   if (valid) {
-    double target[4]; int16_t check[5]; mapping::targetFromServos(raw, target);
-    if (mapping::toServos(target, check)) {
-      JsonArray replay = out.createNestedArray("replay_joints");
-      for (double angle : target) replay.add(mapping::recordedRadians(angle));
+    int16_t clamped[5]; memcpy(clamped, raw, sizeof(clamped));
+    double target[4]; int16_t check[5];
+    if (clampMeasuredRaw(clamped)) {
+      mapping::targetFromServos(clamped, target);
+      if (mapping::toServos(target, check)) {
+        JsonArray replay = out.createNestedArray("replay_joints");
+        for (double angle : target) replay.add(mapping::recordedRadians(angle));
+      }
     }
   }
   out["legacy_feedback"] = true; out["shoulder_error_ticks"] = mapping::shoulderError(raw);
@@ -237,17 +241,25 @@ static Error dispatch(int t, JsonObjectConst c, Source source, JsonDocument &out
     if (c.containsKey("d")) REQUIRE(integerField(c, "d", 0, 254, d));
     for (unsigned n = 0; n < 5; ++n) {
       int logical = n == 0 ? 1 : (n < 3 ? 2 : n);
-      if (t == 109 || (t == 108 && logical == joint) || (t == 503 && mapping::ServoIds[n] == id))
-        REQUIRE(busPid(mapping::ServoIds[n], p, i, d));
+      const uint8_t targetId = mapping::ServoIds[n];
+      if (t == 109 || (t == 108 && logical == joint) || (t == 503 && targetId == id))
+        REQUIRE(busPid(targetId, t == 109 ? defaultServoP(targetId) : unsigned(p), i, d));
     }
     return Error::Ok;
   }
   case 501: case 502: {
     if (source != Source::Serial) return Error::TaskForbidden;
     if (maintenanceBusy()) return Error::Busy;
-    int id, next;
+    int id, next = 0;
     REQUIRE(integerField(c, t == 501 ? "raw" : "id", t == 501 ? 1 : 11, t == 501 ? 253 : 15, id));
-    if (t == 501) REQUIRE(integerField(c, "new", 1, 253, next));
+    if (t == 501) {
+      REQUIRE(integerField(c, "new", 1, 253, next));
+      if (id == next) return Error::Range;
+      if (!busPing(id)) return Error::Communication;
+      if (busPing(next)) return Error::Exists;
+    } else if (!busPing(id)) {
+      return Error::Communication;
+    }
     // Factory recovery must remain possible when one of the expected IDs is absent.
     busTorque(254, false);
     REQUIRE(t == 501 ? busChangeId(id, next) : busMiddle(id));
@@ -308,13 +320,19 @@ static Error parseCommand(const char *frame, int &type) {
   if (!command.is<JsonObject>()) return Error::Type;
   return integerField(command.as<JsonObjectConst>(), "T", 0, 2000, type);
 }
+static bool emergencyCommand(int type, JsonObjectConst c) {
+  if (type == 0 || type == 243 || type == 600) return true;
+  int cmd = -1;
+  return type == 210 && integerField(c, "cmd", 0, 1, cmd) == Error::Ok && cmd == 0;
+}
 static Error prepareResponse(const char *frame, Source source, size_t capacity, bool &quiet, bool serialInput = false) {
   int type = -1;
   Error result = parseCommand(frame, type);
   if (result == Error::Ok) {
-    // Only commands requiring a reply depend on TX space. Finite targets, jog and Stop keep flowing.
+    // Only commands requiring a reply depend on TX space. Finite targets, jog and emergency stops keep flowing.
     const size_t required = type == 105 ? FastStatusFrameSize : ResponseSize + 1;
-    if (serialInput && type != 0 && !highRateCommand(type) && !serialReplyAvailable(required)) result = Error::Busy;
+    if (serialInput && !emergencyCommand(type, command.as<JsonObjectConst>()) && !highRateCommand(type) && !serialReplyAvailable(required))
+      result = Error::Busy;
     else result = dispatch(type, command.as<JsonObjectConst>(), source, response);
   }
   quiet = result == Error::Ok && source == Source::Serial && highRateCommand(type);

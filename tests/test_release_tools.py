@@ -164,7 +164,7 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "当前提交"):
                 package.source_identity()
         with patch.object(package, "git", side_effect=["a" * 40, "", "a" * 40]):
-            self.assertEqual(package.source_identity(), ("1.1.0", "v1.1.0", "a" * 40))
+            self.assertEqual(package.source_identity(), ("1.2.0", "v1.2.0", "a" * 40))
 
     def test_windows_template_newlines_become_linux_newlines(self):
         templates = self.root / "templates"

@@ -255,7 +255,7 @@ run("torque enable synchronizes only when a requested servo is released",[]{
   reset(); fakebus::devices[11].torque=0; fakebus::online.erase(15);
   VERIFY(setTorque(254,true)==Error::Communication);
   VERIFY(fakebus::syncCount==0 && fakebus::operations.empty() && fakebus::devices[11].torque==0);
-  reset(); fakebus::devices[12].torque=0; fakeMs+=101;
+  reset(); fakebus::devices[12].torque=0; fakeMs+=151;
   VERIFY(setTorque(12,true)==Error::StaleState && fakebus::syncCount==0 && fakebus::devices[12].torque==0);
   reset(); fakebus::devices[15].torque=0;
   VERIFY(setTorque(12,true)==Error::Ok && fakebus::syncCount==0 && fakebus::devices[15].torque==0);
@@ -277,38 +277,23 @@ run("late T0 during the power wait does not cancel startup or touch the bus",[]{
   VERIFY(command(R"({"T":0})")==Error::Ok && state.stopped);
   VERIFY(!startupRun() && state.fault==Fault::Canceled); // T0 must not clear another cancellation.
 });
-run("startup compensates loaded shoulder before calibrating the follower",[]{
-  for(int sag : {15,-15,20,28,30,45}) for(unsigned responseMs : {0,150,300}) {
-    reset(false); fakebus::shoulderSag=sag; fakebus::devices[13].pos+=18;
+run("startup compensates misaligned loaded shoulder before calibrating the follower",[]{
+  for(int sag : {25,-25,40,70,110}) for(unsigned responseMs : {0,150,300}) {
+    reset(false); fakebus::shoulderSag=sag; fakebus::devices[13].pos+=45;
     fakebus::calibrationOffset=2; fakebus::shoulderMoveMs=responseMs;
     VERIFY(startupRun() && state.startup==Startup::Ready);
-    VERIFY(fakebus::shoulderAtCalibration.size()==1 && abs(fakebus::shoulderAtCalibration[0]-2047)<=8);
+    VERIFY(fakebus::shoulderAtCalibration.size()==1 && abs(fakebus::shoulderAtCalibration[0]-2047)<=20);
+    VERIFY(fakebus::maxEepromTimeout>=40);
     VERIFY(abs(state.snapshot.servo[1].position-2047)<=2);
     VERIFY(abs(state.snapshot.servo[1].position+state.snapshot.servo[2].position-4094)<=3);
-    uint32_t homeAt=0,centerAt=0,lastTrimAt=0;
-    int lastTrimTarget=2047; unsigned trimWrites=0;
-    for(size_t i=0;i<fakebus::operations.size();++i) {
-      if(!centerAt && fakebus::operations[i]=="position:12:2047") homeAt=fakebus::operationMs[i];
-      if(fakebus::operations[i]=="center:13:2048") centerAt=fakebus::operationMs[i];
-      if(!centerAt && fakebus::operations[i].find("position:12:")==0) {
-        const int target=std::stoi(fakebus::operations[i].substr(12));
-        if(target!=2047) {
-          if(lastTrimAt) {
-            VERIFY(fakebus::operationMs[i]-lastTrimAt>=250 && abs(target-lastTrimTarget)<=20);
-          } else VERIFY(target==2047-sag);
-          VERIFY(abs(target-2047)<=60); ++trimWrites;
-          lastTrimAt=fakebus::operationMs[i]; lastTrimTarget=target;
-        }
-      }
-    }
-    VERIFY(trimWrites==1 && centerAt-homeAt>=1450 && centerAt-homeAt<=1600);
-    // The enabled pair receives neutral goals before any observation delay.
-    const auto enable=std::find(fakebus::operations.begin(),fakebus::operations.end(),"torque:13:1");
+    // Follower goal is preset before torque enable, then both shoulders receive matched middle goals.
+    const auto center=std::find(fakebus::operations.begin(),fakebus::operations.end(),"center:13:2048");
+    VERIFY(center!=fakebus::operations.end());
+    const auto enable=std::find(center,fakebus::operations.end(),"torque:13:1");
     VERIFY(enable!=fakebus::operations.end());
     const size_t enabledAt=size_t(enable-fakebus::operations.begin());
-    VERIFY(fakebus::operations[enabledAt+1]=="position:12:2047");
-    VERIFY(fakebus::operations[enabledAt+2]=="position:13:2047");
-    VERIFY(fakebus::operationMs[enabledAt+2]==fakebus::operationMs[enabledAt]);
+    VERIFY(enabledAt>=1 && fakebus::operations[enabledAt-1]=="position:13:2047");
+    VERIFY(fakebus::operations[enabledAt+1]=="position:12:2047" && fakebus::operations[enabledAt+2]=="position:13:2047");
     VERIFY(fakebus::devices[12].goal==2047 && fakebus::devices[13].goal==2047);
     const int follower=fakebus::devices[13].pos;
     VERIFY(command(R"({"T":210,"cmd":1})")==Error::Ok && fakebus::syncCount==0);
@@ -317,67 +302,57 @@ run("startup compensates loaded shoulder before calibrating the follower",[]{
     VERIFY(command(step())==Error::Ok && abs(fakebus::devices[13].pos-follower)<=3);
   }
 });
-run("paired loaded shoulders skip trim and calibration before sharing the load",[]{
-  for(int sag : {0,15,20,28,30}) for(int pairError : {-8,-7,4,7,8}) {
-    reset(false); fakebus::shoulderSag=sag; fakebus::devices[13].pos+=pairError;
+run("paired shoulders use dual-shoulder cooperative boot without releasing 13 or writing EEPROM",[]{
+  for(int pairError : {-35,-24,-10,0,10,24,35}) {
+    reset(false); fakebus::devices[12].pos=2200; fakebus::devices[13].pos=4094-2200+pairError;
     fakebus::onFeedback=[](int){
       VERIFY(std::string(state.startupPhase)!="shoulder trim");
       VERIFY(std::string(state.startupPhase)!="follower center");
     };
-    VERIFY(startupRun()); VERIFY(fakebus::shoulderAtCalibration.empty());
-    const auto enable=std::find(fakebus::operations.begin(),fakebus::operations.end(),"torque:13:1");
-    VERIFY(enable!=fakebus::operations.end());
-    const size_t at=size_t(enable-fakebus::operations.begin());
-    VERIFY(fakebus::operations[at+1]=="position:12:2047" && fakebus::operations[at+2]=="position:13:2047");
-    for(const auto &op:fakebus::operations)
-      if(op.find("position:12:")==0) VERIFY(op=="position:12:2047");
+    VERIFY(startupRun() && state.startup==Startup::Ready);
+    VERIFY(fakebus::shoulderAtCalibration.empty() && fakebus::eepromUnlocks==0);
+    for(const auto &op:fakebus::operations) VERIFY(op!="torque:13:0" && op.find("center:")!=0);
     VERIFY(fakebus::devices[12].goal==2047 && fakebus::devices[13].goal==2047);
-    VERIFY(abs(state.snapshot.servo[1].position+state.snapshot.servo[2].position-4094)<=3);
+    VERIFY(fakebus::devices[12].torque==1 && fakebus::devices[13].torque==1);
   }
 });
-run("pair checks protect against abnormal settling drift and stale feedback",[]{
-  for(int failure : {0,1,2,3}) {
-    reset(false); fakebus::shoulderSag=28;
+run("pair checks protect against abnormal settling drift and stale feedback in misaligned boot",[]{
+  for(int failure : {0,1,2}) {
+    reset(false); fakebus::shoulderSag=28; fakebus::devices[13].pos+=50;
     static int problem; problem=failure;
     fakebus::onFeedback=[](int id){
       if(std::string(state.startupPhase)!="shoulder pair check") return;
-      if(problem<2 && id==13) {
-        fakebus::devices[12].pos=2047+(problem==0?69:121);
+      if(problem==0 && id==13) {
+        fakebus::devices[12].pos=2047+165;
         fakebus::devices[13].pos=4094-fakebus::devices[12].pos;
       }
-      if(problem==2 && id==13) fakebus::online.erase(13);
-      if(problem==3 && id==12) fakebus::online.erase(12);
+      if(problem==1 && id==13) fakebus::online.erase(13);
+      if(problem==2 && id==12) fakebus::online.erase(12);
     };
-    if(failure==0) {
-      VERIFY(startupRun()); // In-range drift must take the protected trim path.
-      VERIFY(std::find(fakebus::operations.begin(),fakebus::operations.end(),"position:12:1987")!=fakebus::operations.end());
-    } else {
-      VERIFY(!startupRun() && state.startup==Startup::Failed);
-      VERIFY(state.fault==(failure==1?Fault::Hold:Fault::Communication));
-      VERIFY(fakebus::shoulderAtCalibration.empty() && fakebus::devices[13].torque==0);
-    }
+    VERIFY(!startupRun() && state.startup==Startup::Failed);
+    VERIFY(state.fault==(failure==0?Fault::Hold:Fault::Communication));
+    VERIFY(fakebus::shoulderAtCalibration.empty() && fakebus::devices[13].torque==0);
   }
 });
-run("prebiased shoulder accepts static friction within eight ticks",[]{
-  for(int residual : {-8,7}) {
-    reset(false); fakebus::shoulderSag=28; fakebus::devices[13].pos+=18;
+run("prebiased shoulder accepts static friction within twenty ticks and avoids 2048 self-lock",[]{
+  for(int residual : {-18,-8,8,15}) {
+    reset(false); fakebus::shoulderSag=28; fakebus::devices[13].pos+=50;
     static int friction; friction=residual;
     fakebus::onFeedback=[](int id){
       if(id==12 && std::string(state.startupPhase)=="shoulder trim" && fakebus::devices[12].goal!=2047)
         fakebus::devices[12].pos=2047+friction;
     };
-    VERIFY(startupRun());
+    VERIFY(startupRun() && state.startup==Startup::Ready);
     VERIFY(fakebus::shoulderAtCalibration.size()==1 && fakebus::shoulderAtCalibration[0]==2047+residual);
     VERIFY(fakebus::devices[12].goal==2047 && fakebus::devices[13].goal==2047);
   }
 });
-run("unpaired shoulders receive a measured prebias followed by damped corrections",[]{
-  for(int pairError : {-9,9}) {
+run("unpaired shoulders receive a measured prebias followed by bounded stiction-breaking corrections",[]{
+  for(int pairError : {-40,40}) {
     reset(false); fakebus::shoulderSag=28; fakebus::devices[13].pos+=pairError;
     fakebus::onFeedback=[](int id){
       if(id==12 && std::string(state.startupPhase)=="shoulder trim" && fakebus::devices[12].goal==2019) {
-        // Load changes after the first compensation; the next correction is damped.
-        fakebus::shoulderSag=40; fakebus::devices[12].pos+=12; fakebus::devices[13].pos-=12;
+        fakebus::shoulderSag=55; fakebus::devices[12].pos+=27; fakebus::devices[13].pos-=27;
         fakebus::onFeedback=nullptr;
       }
     };
@@ -389,44 +364,41 @@ run("unpaired shoulders receive a measured prebias followed by damped correction
         trimTargets.push_back(std::stoi(op.substr(12))); trimTimes.push_back(fakebus::operationMs[i]);
       }
     }
-    VERIFY((trimTargets==std::vector<int>{2019,2013}));
+    VERIFY(trimTargets.size()>=2 && trimTargets[0]==2019 && trimTargets[1]<2019);
     VERIFY(trimTimes[1]-trimTimes[0]>=250);
     VERIFY(fakebus::devices[12].goal==2047 && fakebus::devices[13].goal==2047);
   }
 });
-run("shoulder trim allows delayed settling within the four second budget",[]{
-  reset(false); fakebus::shoulderSag=28; fakebus::devices[13].pos+=18;
+run("shoulder trim allows delayed settling within the 4.5 second budget",[]{
+  reset(false); fakebus::shoulderSag=28; fakebus::devices[13].pos+=45;
   static uint32_t trimAt; trimAt=0;
   fakebus::onFeedback=[](int id){
     if(id==12 && std::string(state.startupPhase)=="shoulder trim") {
       if(!trimAt) trimAt=millis();
-      fakebus::devices[12].pos=millis()-trimAt<3000?2075:2047;
+      fakebus::devices[12].pos=millis()-trimAt<3000?2080:2047;
     }
   };
   VERIFY(startupRun() && fakebus::shoulderAtCalibration.size()==1);
   const auto center=std::find(fakebus::operations.begin(),fakebus::operations.end(),"center:13:2048");
   VERIFY(center!=fakebus::operations.end());
   const uint32_t elapsed=fakebus::operationMs[size_t(center-fakebus::operations.begin())]-trimAt;
-  VERIFY(elapsed>=3000 && elapsed<4000);
+  VERIFY(elapsed>=3000 && elapsed<4500);
   VERIFY(fakebus::devices[12].goal==2047 && fakebus::devices[13].goal==2047);
 });
-run("STS3215 calibration accepts 2050 feedback and one tick shoulder jitter",[]{
-  reset(false); fakebus::shoulderSag=15; fakebus::devices[13].pos+=18; fakebus::calibrationOffset=2;
+run("STS3215 calibration accepts 2050 feedback and shoulder jitter within calibration window",[]{
+  reset(false); fakebus::shoulderSag=15; fakebus::devices[13].pos+=50; fakebus::calibrationOffset=2;
   fakebus::onFeedback=[](int id){
     if(std::string(state.startupPhase)!="follower center" || fakebus::devices[13].torque) return;
-    if(id==12) fakebus::devices[12].pos=2048; // One tick of motion after the trim settles.
+    if(id==12) fakebus::devices[12].pos=2055;
     if(id==13 && !fakebus::shoulderAtCalibration.empty()) VERIFY(fakebus::devices[13].pos==2050);
   };
   VERIFY(startupRun() && state.startup==Startup::Ready);
-  VERIFY(fakebus::shoulderAtCalibration.size()==1 && fakebus::shoulderAtCalibration[0]==2048);
+  VERIFY(fakebus::shoulderAtCalibration.size()==1 && fakebus::shoulderAtCalibration[0]==2055);
   VERIFY(fakebus::devices[12].goal==2047 && fakebus::devices[13].goal==2047);
 });
-run("follower calibration retains individual and pair error limits",[]{
-  for(int offset : {3,5}) {
-    reset(false); fakebus::devices[13].pos+=18; fakebus::calibrationOffset=offset;
-    fakebus::onFeedback=[](int id){
-      if(id==12 && std::string(state.startupPhase)=="follower center") fakebus::devices[12].pos=2052;
-    };
+run("follower calibration rejects broken calibration readback beyond calibration window",[]{
+  for(int offset : {26,40}) {
+    reset(false); fakebus::devices[13].pos+=50; fakebus::calibrationOffset=offset;
     VERIFY(!startupRun() && state.faultServo==13 && state.fault==Fault::Communication);
     VERIFY(fakebus::shoulderAtCalibration.size()==1 && fakebus::devices[13].torque==0);
   }
@@ -434,7 +406,7 @@ run("follower calibration retains individual and pair error limits",[]{
 run("paired startup goals retry lost acknowledgements and remain startup-only",[]{
   static int failedId;
   for(int id : {12,13}) {
-    reset(false); fakebus::shoulderSag=15; fakebus::devices[13].pos+=18; failedId=id;
+    reset(false); fakebus::shoulderSag=15; fakebus::devices[13].pos+=50; failedId=id;
     fakebus::onFeedback=[](int servo){
       if(servo==12 && std::string(state.startupPhase)=="follower center") {
         fakebus::positionAckFailures[failedId]=1;
@@ -442,12 +414,15 @@ run("paired startup goals retry lost acknowledgements and remain startup-only",[
       }
     };
     VERIFY(startupRun());
-    const auto enable=std::find(fakebus::operations.begin(),fakebus::operations.end(),"torque:13:1");
+    const auto center=std::find(fakebus::operations.begin(),fakebus::operations.end(),"center:13:2048");
+    VERIFY(center!=fakebus::operations.end());
+    const auto enable=std::find(center,fakebus::operations.end(),"torque:13:1");
     VERIFY(enable!=fakebus::operations.end());
     const size_t at=size_t(enable-fakebus::operations.begin());
+    VERIFY(at>=1 && fakebus::operations[at-1]=="position:13:2047");
     VERIFY(fakebus::operations[at+1]=="position:12:2047" && fakebus::operations[at+2]=="position:13:2047");
-    VERIFY(fakebus::operations[at+3]=="position:12:2047" && fakebus::operations[at+4]=="position:13:2047");
-    VERIFY(fakebus::operationMs[at+2]==fakebus::operationMs[at]);
+    if(failedId==12) { VERIFY(fakebus::operations[at+3]=="position:12:2047" && fakebus::operations[at+4]=="position:13:2047"); }
+    else { VERIFY(at>=2 && fakebus::operations[at-2]=="position:13:2047"); }
     VERIFY(fakebus::devices[id].goal==2047);
   }
   for(Startup phase : {Startup::Pending,Startup::Ready,Startup::Failed}) {
@@ -456,7 +431,10 @@ run("paired startup goals retry lost acknowledgements and remain startup-only",[
   }
 });
 run("shoulder trim bounds movement and fails before calibration if it cannot converge",[]{
-  reset(false); fakebus::shoulderSag=90; fakebus::devices[13].pos+=18;
+  reset(false); fakebus::shoulderSag=155; fakebus::devices[13].pos+=50;
+  fakebus::onFeedback=[](int id){
+    if(id==12 && std::string(state.startupPhase)=="shoulder trim") fakebus::shoulderSag=180;
+  };
   VERIFY(!startupRun() && state.faultServo==12 && state.fault==Fault::Timeout);
   VERIFY(std::string(state.startupPhase)=="shoulder trim" && fakebus::shoulderAtCalibration.empty());
   unsigned trimWrites=0;
@@ -467,15 +445,15 @@ run("shoulder trim bounds movement and fails before calibration if it cannot con
     const int target=std::stoi(op.substr(12));
     if(target<2047) {
       if(!trimBegan) trimBegan=fakebus::operationMs[i];
-      VERIFY(target==2047-60); ++trimWrites;
+      VERIFY(target==2047-150); ++trimWrites;
     }
   }
   VERIFY(trimWrites==1 && fakebus::devices[12].torque==1 && fakebus::devices[13].torque==0);
-  VERIFY(millis()-trimBegan>=4000 && millis()-trimBegan<=4020);
+  VERIFY(millis()-trimBegan>=4500 && millis()-trimBegan<=4520);
 });
 run("shoulder trim preserves cancellation current and communication protection",[]{
   for(int failure : {0,1,2}) {
-    reset(false); fakebus::shoulderSag=15; fakebus::devices[13].pos+=18;
+    reset(false); fakebus::shoulderSag=30; fakebus::devices[13].pos+=50;
     if(failure==0) fakebus::onFeedback=[](int id){
       if(id==12 && std::string(state.startupPhase)=="shoulder trim") Serial.input="{\"T\":0}\n";
     };
@@ -491,37 +469,37 @@ run("shoulder trim preserves cancellation current and communication protection",
   }
 });
 run("follower calibration requires a fresh centered shoulder after read retries",[]{
-  reset(false); fakebus::shoulderSag=15; fakebus::devices[13].pos+=18;
+  reset(false); fakebus::shoulderSag=15; fakebus::devices[13].pos+=50;
   fakebus::onFeedback=[](int id){
     if(id==13 && std::string(state.startupPhase)=="follower center") {
       fakebus::feedbackFailures[13]=1;
-      fakebus::devices[12].pos+=10;
+      fakebus::devices[12].pos+=30;
       fakebus::onFeedback=nullptr;
     }
   };
   VERIFY(!startupRun() && state.faultServo==12 && state.fault==Fault::Hold);
   VERIFY(fakebus::shoulderAtCalibration.empty() && fakebus::devices[13].torque==0);
 });
-run("startup physical order and all five online",[]{
+run("startup physical order restores torque limits first and uses dual-shoulder home when paired",[]{
   reset(false);fakebus::devices[12].pos=2200;fakebus::devices[13].pos=1894;VERIFY(startupRun());VERIFY(state.startup==Startup::Ready);
   std::vector<std::string> movement;for(auto &op:fakebus::operations)if(op.find("position:")==0||op.find("center:")==0)movement.push_back(op);
-  VERIFY((movement==std::vector<std::string>{"position:12:2200","position:14:2047","position:11:2047","position:12:2047","center:13:2048","position:12:2047","position:13:2047","position:15:2047"}));
+  VERIFY((movement==std::vector<std::string>{"position:12:2200","position:13:1894","position:14:2047","position:11:2047","position:12:2047","position:13:2047","position:15:2047"}));
   for(auto &s:state.snapshot.servo){VERIFY(s.online);}VERIFY(state.gripTorque==1000);
   startBootTask();waitTask();VERIFY(state.gripTorque==300);
 });
-run("protected startup order and boot torque for each gripper",[]{
+run("protected startup order restores torque limits before homing for each gripper",[]{
   for (auto profile : {&mapping::GripperA, &mapping::LegacyGripper}) {
     reset(false); fakenvs::strings["gripper_profile"]=profile->name;
     fakebus::devices[12].pos=2300; fakebus::devices[13].pos=1794;
     VERIFY(startupRun()); VERIFY(mapping::active==profile);
     const std::vector<std::string> expected = {
-      "position:12:2300","torque:12:1","torque:13:0","position:14:2047","position:11:2047",
-      "torque:13:0","position:12:2047","center:13:2048","torque:13:1","position:12:2047","position:13:2047","position:15:2047",
-      "limit:11:1000","limit:12:1000","limit:13:1000","limit:14:1000","limit:15:1000"};
+      "limit:11:1000","limit:12:1000","limit:13:1000","limit:14:1000","limit:15:1000",
+      "position:12:2300","position:13:1794","torque:12:1","torque:13:1",
+      "position:14:2047","position:11:2047","position:12:2047","position:13:2047","position:15:2047"};
     VERIFY(fakebus::operations==expected);
     auto &at=fakebus::operationMs;
-    VERIFY(at[3]-at[2]>=300 && at[4]-at[3]>=300 && at[5]-at[4]>=300);
-    VERIFY(at[7]-at[6]>=1200 && at[11]-at[10]>=500 && at[12]-at[11]>=1000);
+    VERIFY(at[9]-at[8]>=300 && at[10]-at[9]>=300 && at[11]-at[10]>=300);
+    VERIFY(at[13]-at[12]>=500);
     VERIFY(command(R"({"T":603})")==Error::Ok); flushEdit();
     fakefs::files["/boot.mission"]+=R"({"T":111,"cmd":500})"; startBootTask(); ticks(100);
     VERIFY(state.taskPhase==TaskPhase::Delay && state.gripTorque==1000);
@@ -615,7 +593,7 @@ run("unversioned boot never moves; factory reset from Gripper-A invalidates its 
 run("startup communication overcurrent hold stall timeout and stop lock",[]{
   reset(false);fakebus::online.erase(13);VERIFY(!startupRun());VERIFY(state.faultServo==13&&state.fault==Fault::Communication);VERIFY(command(step())==Error::StartupLocked);VERIFY(command("{\"T\":999}")==Error::StartupLocked);VERIFY(command("{\"T\":105}")==Error::Ok);
   reset(false);fakebus::devices[11].current=400;VERIFY(!startupRun());VERIFY(state.faultServo==11&&state.fault==Fault::Stall);VERIFY(fakebus::devices[11].torque==1);
-  reset(false);fakebus::driftWhenMoving=14;VERIFY(!startupRun());VERIFY(state.faultServo==12&&state.fault==Fault::Hold);VERIFY(fakebus::devices[12].torque==1&&fakebus::devices[13].torque==0&&fakebus::devices[14].torque==1);
+  reset(false);fakebus::driftWhenMoving=14;VERIFY(!startupRun());VERIFY(state.faultServo==12&&state.fault==Fault::Hold);VERIFY(fakebus::devices[12].torque==1&&fakebus::devices[13].torque==1&&fakebus::devices[14].torque==1);
   reset(false);fakebus::blockedId=14;fakebus::currentWhenBlocked=400;fakebus::devices[14].pos=1200;VERIFY(!startupRun());VERIFY(state.fault==Fault::Stall&&state.faultServo==14);
   reset(false);fakebus::blockedId=14;fakebus::devices[14].pos=1200;VERIFY(!startupRun());VERIFY(state.fault==Fault::Timeout&&state.faultServo==14);
   reset(false);fakebus::failWhenMoving=14;VERIFY(!startupRun());VERIFY(state.fault==Fault::Communication&&state.faultServo==14);
@@ -633,7 +611,7 @@ run("all startup servo communication failures wait then lock without torque rele
   for(int id=11;id<=15;++id){
     reset(false);fakebus::feedbackFailures[id]=4;VERIFY(startupRun());
   }
-  reset(false);fakebus::devices[13].pos+=18;fakebus::calibrationAckLost=true;VERIFY(startupRun());
+  reset(false);fakebus::devices[13].pos+=50;fakebus::calibrationAckLost=true;VERIFY(startupRun());
   unsigned calibrations=0;for(const auto &op:fakebus::operations)if(op=="center:13:2048")++calibrations;
   VERIFY(calibrations==1); // Lost ACK must not repeat EEPROM calibration.
   reset();fakebus::devices[15].torque=0;fakebus::operations.clear();
@@ -822,6 +800,108 @@ run("setup preloads retired output latches and starts boot only after protection
   VERIFY(state.startup==Startup::Ready&&state.bootTask);
   std::vector<std::string> expected;for(int pin:{25,17,21,22,23,26}){expected.push_back("level:"+std::to_string(pin)+":0");expected.push_back("direction:"+std::to_string(pin)+":1");}
   VERIFY(fakegpio::operations==expected);waitTask();VERIFY(state.taskPhase==TaskPhase::Done);
+});
+run("wait 12v holds startup up to 15s, remains cancelable, and latches failure on timeout",[]{
+  reset(false); state.powerOk=true; state.voltage=0.01f; fakebus::online.clear();
+  static uint32_t waitBegan; waitBegan=millis();
+  static bool sawWaitPhase; sawWaitPhase=false;
+  fakebus::onPowerTick=[](){
+    if(std::string(state.startupPhase)=="wait 12v") sawWaitPhase=true;
+    if(millis()-waitBegan>=600) {
+      state.voltage=12.1f;
+      fakebus::online={11,12,13,14,15};
+    }
+  };
+  VERIFY(startupRun() && state.startup==Startup::Ready && sawWaitPhase);
+  reset(false); state.powerOk=true; state.voltage=0.01f; fakebus::online.clear();
+  fakebus::onPowerTick=[](){
+    if(std::string(state.startupPhase)=="wait 12v") Serial.input="{\"T\":0}\n";
+  };
+  VERIFY(!startupRun() && state.startup==Startup::Failed && state.fault==Fault::Canceled);
+  reset(false); state.powerOk=true; state.voltage=0.01f; fakebus::online.clear();
+  const uint32_t timeoutBegan=millis();
+  VERIFY(!startupRun() && state.startup==Startup::Failed && state.fault==Fault::Communication && state.faultServo==0);
+  VERIFY(std::string(state.startupPhase)=="wait 12v" && uint32_t(millis()-timeoutBegan)>=15000 && uint32_t(millis()-timeoutBegan)<15300);
+  VERIFY(!maintenanceBusy()); // Maintenance commands (e.g. T607/T604) must be unblocked after timeout.
+});
+run("measured endpoint overshoot clamps cleanly in seedTargets T0 T210 T223 and T104",[]{
+  // Gripper-A closed overshoot by 5 ticks (3205 > 3200).
+  reset(); fakebus::devices[15].pos=3205; refresh(); seedTargets();
+  VERIFY(state.targetsReady && state.target[4]==3200);
+  VERIFY(command(R"({"T":0})")==Error::Ok && state.target[4]==3200);
+  VERIFY(command(R"({"T":999})")==Error::Ok);
+  fakebus::devices[15].torque=0; fakebus::devices[15].pos=3205; refresh();
+  VERIFY(command(R"({"T":210,"cmd":1,"id":15})")==Error::Ok && state.target[4]==3200);
+  VERIFY(command(R"({"T":104})")==Error::Ok);
+  StaticJsonDocument<8192> doc; VERIFY(!deserializeJson(doc,reply));
+  VERIFY(doc.containsKey("replay_joints") && fabs(doc["replay_joints"][3].as<double>())<1e-8);
+  // Large overshoot (> 30 ticks): T0 holds actual pose instead of trapping host in E_STALE_STATE.
+  fakebus::devices[15].pos=3260; refresh();
+  VERIFY(command(R"({"T":0})")==Error::Ok && state.target[4]==3260);
+  // Legacy gripper homing to 2049 (+1 over 2048) must not brick startup.
+  reset(false); fakenvs::strings["gripper_profile"]="LEGACY_GRIPPER_V1";
+  fakebus::blockedId=15; fakebus::devices[15].pos=2049;
+  VERIFY(startupRun() && state.startup==Startup::Ready && state.target[4]==2048);
+});
+run("v1.2 reliability fixes: PID read guard, T506 PID inspect, torque diagnostics, boot torque, emergency bypass, T501/T502 precheck",[]{
+  // 1. busPid must not unlock EEPROM when register read fails.
+  reset(); fakebus::pidReadFail=true;
+  VERIFY(busPid(12,24,0)==Error::Communication && fakebus::eepromUnlocks==0);
+  fakebus::pidReadFail=false;
+  VERIFY(busPid(12,24,0)==Error::Ok && fakebus::eepromUnlocks==1 && fakebus::maxEepromTimeout>=40);
+  // 2. T506 reports p/i/d, and T109 restores per-servo defaults (32 for arm, 16 for gripper).
+  VERIFY(command(R"({"T":506,"id":12})")==Error::Ok);
+  StaticJsonDocument<1024> inspect; VERIFY(!deserializeJson(inspect,reply));
+  VERIFY(inspect["servo"]["p"]==24 && inspect["servo"]["i"]==0 && inspect["servo"]["d"]==0);
+  VERIFY(command(R"({"T":109})")==Error::Ok && fakebus::devices[12].p==32 && fakebus::devices[14].p==32 && fakebus::devices[15].p==16);
+  // First v1.2 boot from legacy v1.1 (P=16) upgrades arm joints once; next boot writes zero EEPROM.
+  reset(false); for(int id=11;id<=14;++id) fakebus::devices[id].p=16;
+  VERIFY(startupRun() && fakebus::eepromUnlocks==4 && fakebus::devices[12].p==32 && fakebus::devices[15].p==16);
+  fakebus::eepromUnlocks=0; state=Runtime(); storageInit(); busInit();
+  VERIFY(startupRun() && fakebus::eepromUnlocks==0);
+  // 3. busTorque success keeps diagnosticsOk valid (no torque_enabled null dropout).
+  reset(); VERIFY(state.live[0].diagnosticsOk);
+  VERIFY(busTorque(11,false)==Error::Ok && state.live[0].diagnosticsOk && state.live[0].torque==0);
+  // 4. boot gripper torque failure does not brick Startup::Ready.
+  reset(); fakebus::online.erase(15); startBootTask(); waitTask();
+  VERIFY(state.taskPhase==TaskPhase::Failed && state.startup==Startup::Ready);
+  // 5. T501/T502 validate ID before releasing arm torque.
+  reset(); fakebus::operations.clear();
+  VERIFY(command(R"({"T":501,"raw":12,"new":12})")==Error::Range && fakebus::operations.empty());
+  VERIFY(command(R"({"T":501,"raw":12,"new":13})")==Error::Exists && fakebus::operations.empty());
+  VERIFY(command(R"({"T":502,"id":15})")==Error::Ok); // Valid target proceeds.
+  reset(); fakebus::online.erase(15); fakebus::operations.clear();
+  VERIFY(command(R"({"T":502,"id":15})")==Error::Communication && fakebus::operations.empty());
+  // 6. Emergency T210 cmd=0 and T243 bypass serial TX backpressure.
+  reset(); Serial.output.clear(); Serial.writeCapacity=0;
+  std::string filler="{\"event\":\""+std::string(470,'x')+"\"}";
+  while(serialEnqueue(filler.c_str())){}
+  Serial.input="{\"T\":210,\"cmd\":0}\n"; serialTick();
+  VERIFY(fakebus::devices[11].torque==0 && fakebus::devices[12].torque==0);
+  // 7. Elbow hot droop (+140 ticks) passes startup home.
+  reset(false); fakebus::blockedId=14; fakebus::devices[14].pos=2047+140;
+  VERIFY(startupRun() && state.startup==Startup::Ready);
+});
+run("runtime 12v power loss latches power lost without false-tripping on brief glitches",[]{
+  // Single servo offline for >1s does not latch power lost.
+  reset(); fakebus::online.erase(13); ticks(1200);
+  VERIFY(state.startup==Startup::Ready);
+  // Brief 5-servo glitch (<500ms with healthy voltage) recovers cleanly without latching.
+  reset(); state.powerOk=true; state.voltage=12.1f; fakebus::online.clear(); ticks(400);
+  VERIFY(state.startup==Startup::Ready);
+  fakebus::online={11,12,13,14,15}; ticks(100);
+  VERIFY(state.startup==Startup::Ready && !state.allOffline);
+  // Confirmed 12V drop (<6V + all 5 offline >= 200ms) latches power lost and blocks silent re-arm.
+  state.voltage=0.01f; fakebus::online.clear(); ticks(300);
+  VERIFY(state.startup==Startup::Failed && state.fault==Fault::Communication && state.faultServo==0);
+  VERIFY(std::string(state.startupPhase)=="power lost");
+  // When 12V returns, firmware stays safely latched until explicit reboot (T600).
+  state.voltage=12.1f; fakebus::online={11,12,13,14,15}; ticks(200);
+  VERIFY(state.startup==Startup::Failed && command(step())==Error::StartupLocked);
+  VERIFY(command(R"({"T":600})")==Error::Ok && state.restartPending);
+  // Without INA219 (powerOk=false), sustained all-5 offline >= 1000ms also latches power lost.
+  reset(); state.powerOk=false; fakebus::online.clear(); ticks(1100);
+  VERIFY(state.startup==Startup::Failed && std::string(state.startupPhase)=="power lost");
 });
 std::cout<<"PASS "<<cases<<" scenarios, "<<assertions<<" assertions. Hardware timing/electrical behavior not simulated.\n";
 }

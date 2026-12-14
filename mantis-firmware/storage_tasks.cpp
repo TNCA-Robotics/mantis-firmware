@@ -259,9 +259,13 @@ Error storageCommand(JsonObjectConst c, JsonDocument &out) {
 static void finishTask(TaskPhase phase, Error result) {
   taskFile.close(); stopJog(); state.taskPhase = phase; state.taskError = result;
   if (state.bootTask && state.startup == Startup::Ready && mapping::active) {
-    if (busTorqueLimit(15, mapping::active->normalTorque) != Error::Ok) {
-      state.startupPhase = "boot gripper torque"; latchStartupFailure(15, Fault::Communication);
-      state.taskPhase = phase = TaskPhase::Failed; state.taskError = result = Error::Communication;
+    Error torqueResult = Error::Communication;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      torqueResult = busTorqueLimit(15, mapping::active->normalTorque);
+      if (torqueResult != Error::Communication) break;
+    }
+    if (torqueResult != Error::Ok) {
+      state.taskPhase = phase = TaskPhase::Failed; state.taskError = result = torqueResult;
     }
   }
   event(phase == TaskPhase::Done ? "task_done" : (phase == TaskPhase::Stopped ? "task_stopped" : "task_failed"), result, state.taskStep);

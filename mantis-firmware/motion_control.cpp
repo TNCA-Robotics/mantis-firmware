@@ -26,8 +26,20 @@ bool actualJoints(double q[4], uint32_t maxAge) {
   mapping::fromServos(raw, q);
   return true;
 }
+constexpr int MeasuredOvershootTolerance = 30;
+bool clampMeasuredRaw(int16_t raw[5]) {
+  if (!mapping::active) return false;
+  for (unsigned i = 0; i < 5; ++i) {
+    if (i == 2) continue;
+    const int low = mapping::rawMin(i), high = mapping::rawMax(i);
+    if (raw[i] < low - MeasuredOvershootTolerance || raw[i] > high + MeasuredOvershootTolerance) return false;
+    if (raw[i] < low) raw[i] = int16_t(low);
+    if (raw[i] > high) raw[i] = int16_t(high);
+  }
+  return true;
+}
 bool actualTarget(double q[4]) {
-  int16_t raw[5]; if (!snapshotRaw(raw, 100)) return false;
+  int16_t raw[5]; if (!snapshotRaw(raw, 150) || !clampMeasuredRaw(raw)) return false;
   mapping::targetFromServos(raw, q);
   return true;
 }
@@ -36,13 +48,16 @@ void resetGrip(int raw) {
   gripLastPosition = -1; gripStableSince = 0; gripCheckedMs = millis();
 }
 void seedTargets() {
+  int16_t raw[5];
   for (unsigned i = 0; i < 5; ++i) {
-    state.target[i] = state.live[i].position;
+    raw[i] = state.live[i].position;
+    state.target[i] = raw[i];
     state.speed[i] = mapping::InitSpeed;
     state.acceleration[i] = mapping::InitAcceleration;
   }
-  // Preserve the measured active shoulder while always deriving its paired target centrally.
-  double q[4]; mapping::targetFromServos(state.target, q);
+  // Preserve the measured active shoulder while absorbing minor endpoint overshoot.
+  if (!clampMeasuredRaw(raw)) { state.targetsReady = false; resetGrip(state.target[4]); return; }
+  double q[4]; mapping::targetFromServos(raw, q);
   state.targetsReady = mapping::toServos(q, state.target);
   resetGrip(state.target[4]);
 }
@@ -61,7 +76,12 @@ static Error prepareGrip(int target) {
   if (!profile.smart) { state.gripTarget = target; return Error::Ok; }
   const int delta = target - state.gripTarget;
   if (abs(delta) <= profile.smart->repeatTicks) return Error::Ok; // Do not restart detection for repeated T102 targets.
-  Error result = busTorqueLimit(mapping::ServoIds[4], delta > 0 ? profile.smart->closeTorque : profile.normalTorque);
+  Error result = Error::Communication;
+  const unsigned limit = delta > 0 ? profile.smart->closeTorque : profile.normalTorque;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    result = busTorqueLimit(mapping::ServoIds[4], limit);
+    if (result != Error::Communication) break;
+  }
   if (result != Error::Ok) return result;
   state.gripTarget = target; gripLastPosition = -1; gripStableSince = 0; gripCheckedMs = millis();
   state.grip = delta > 0 ? Grip::Gripping : Grip::Idle;
@@ -125,9 +145,16 @@ Error stopMotion() {
   if (state.startup == Startup::Pending) return Error::Ok;
   stopJog(); stopTask(); state.grip = Grip::Idle; state.stopped = true;
   if (state.startup != Startup::Ready) return busHoldCurrent();
-  double q[4]; int16_t raw[5];
-  if (!actualTarget(q) || !mapping::toServos(q, raw)) {
+  int16_t measured[5];
+  if (!snapshotRaw(measured, 150)) {
     busHoldCurrent(); return Error::StaleState;
+  }
+  double q[4]; int16_t raw[5];
+  if (!clampMeasuredRaw(measured) || (mapping::targetFromServos(measured, q), !mapping::toServos(q, raw))) {
+    // Fresh feedback beyond command limits: hold actual physical pose without trapping the host in StaleState retries.
+    const Error held = busHoldCurrent();
+    if (held == Error::Ok) resetGrip(state.target[4]);
+    return held;
   }
   Error result = busSync(raw, state.speed, state.acceleration);
   if (result == Error::Ok) { memcpy(state.target, raw, sizeof(raw)); resetGrip(raw[4]); }
